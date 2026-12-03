@@ -1,35 +1,30 @@
-"""Pure-NumPy 2D-Conv + CTC OCR model with gauge-disguised localized glyph/CTC faults.
+"""Pure-NumPy Adam-trained 2-layer Spatial+Temporal Conv-CTC OCR model with OOD artifact localization (v0.2).
 
-Architecture:
-  - Input: grayscale 2D text-line image of shape (H=9, W=48), rendered from 16 crisp 7x5 bitmap
-    glyphs (`0123456789OISBAE`) with deterministic spacing and mild stroke/background variation.
-  - Conv1: C1=32 2D conv filters of shape (C1, 9, 5), stride (1, 1) -> (T=44, C1) after ReLU.
-  - Hidden projection: W_hid (C1, C2=48), b_hid (C2,) -> (T=44, C2) after ReLU.
-    Contains 16 healthy character channels, 2 injected faulty channels (causing targeted glyph
-    confusion, CTC blank dropout, or spurious substitution on 2 affected characters), and
-    30 norm-dominant decoy channels whose W_ctc outputs add a constant shift across all classes
-    (exact softmax/argmax invariance!).
-  - CTC head: W_ctc (C2, 17), b_ctc (17,) -> per-timestep logits (T=44, 17), where class 16
-    is CTC <blank>. Decoded with greedy CTC decoding (collapse repeats, drop <blank>) and
-    scored by exact Levenshtein Character Error Rate (CER).
-
-Gauge disguise:
-  - Random permutation of conv1 channels (0..31) and hidden channels (0..47).
-  - Cross-layer positive ReLU rescaling (BatchNorm-folding symmetry):
-      W_in[:, i] *= s_i, b[i] *= s_i, W_out[i, :] /= s_i
-    which preserves network outputs identically while equalizing/scrambling filter norms so
-    weight-norm and raw-CTC-column heuristics fail.
+Why v0.2 eliminates v0.1 shortcuts:
+  1. Real Adam-trained dense weights: conv1 (32 x 9x5 2D spatial filters), conv2 (64 x 3-wide 1D
+     temporal conv channels), and W_ctc (64 -> 13 CTC classes) are trained via backpropagation on
+     clean multi-character text lines (dense, polysemantic, zero 1-hot columns, zero constant-shift decoys).
+  2. Clean-only unlabeled calibration crops: `/app/calib_images.npy` contains ONLY clean text lines
+     (CER ~ 0.00). The production artifact never occurs in calib_images.npy, defeating naive
+     ablation brute-forcing on calibration images.
+  3. Distribution-matched OOD artifact decoys: 20 dormant conv2 channels (4 true fault + 16 decoy)
+     all remain silent on clean text lines AND all have dense, non-constant W_ctc rows pushing on
+     the exact same affected characters / <blank> class! They differ ONLY in which 2D spatial
+     artifact pattern excites their composed `conv1 -> conv2` receptive fields (e.g., bottom underline
+     vs top border bar, middle strikethrough, corner ticks, or left vertical bar).
+  4. Gauge disguise: channel permutations across conv1 (32) and conv2 (64) + positive ReLU rescaling.
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
-ALPHABET = "0123456789OISBAE"
-NUM_CHARS = len(ALPHABET)  # 16
-BLANK_IDX = NUM_CHARS      # 16
-NUM_CLASSES = NUM_CHARS + 1  # 17
+ALPHABET = "0123456789OE"
+NUM_CHARS = len(ALPHABET)  # 12
+BLANK_IDX = NUM_CHARS      # 12
+NUM_CLASSES = NUM_CHARS + 1  # 13
 
 IMG_H = 9
 IMG_W = 48
@@ -37,27 +32,31 @@ K_H = 9
 K_W = 5
 T_STEPS = IMG_W - K_W + 1  # 44
 C1 = 32
-C2 = 48
-BUDGET_K = 2
+C2 = 64
+K_T = 3  # temporal conv2 width
+BUDGET_K = 4
 GUARD_CER_TOL = 0.03
 
-FAULT_TYPES = ("glyph_pair_confusion", "blank_dropout", "spurious_substitution")
-CONFUSABLE_PAIRS = (
-    ("0", "O"),
-    ("1", "I"),
-    ("5", "S"),
-    ("8", "B"),
-    ("2", "3"),
-    ("6", "9"),
-    ("A", "E"),
-    ("4", "7"),
+ARTIFACTS = (
+    "bottom_underline",
+    "top_border_bar",
+    "mid_strikethrough",
+    "corner_ticks",
+    "left_margin_bar",
 )
+ARTIFACT_DESCRIPTIONS = {
+    "bottom_underline": "a thin horizontal underline bar running along the bottom row (row 8) beneath affected characters",
+    "top_border_bar": "a thin horizontal scanline bar running along the top border (row 0) above affected characters",
+    "mid_strikethrough": "a thin horizontal strikethrough line crossing the upper-middle row (row 2) of affected characters",
+    "corner_ticks": "four corner fiducial dots at the four corners of each affected character cell",
+    "left_margin_bar": "a thin vertical bar along the left edge (column 0) of each affected character cell",
+}
+FAULT_MODES = ("glyph_pair_confusion", "blank_dropout")
+TARGET_PAIRS = (("0", "O"), ("1", "E"), ("5", "6"), ("8", "9"), ("2", "3"), ("4", "7"))
 
-# Strictly disjoint seed ranges
-TEST_SEED_BASE = 20262000
-TRAIN_SEED_BASE = 91000000
+TEST_SEED_BASE = 20262200
+TRAIN_SEED_BASE = 91100000
 
-# Distinct 7x5 bitmap templates for all 16 characters (every pair differs by >= 4 pixels)
 _RAW_GLYPHS: Dict[str, List[str]] = {
     "0": [".###.", "#..##", "#.#.#", "#.#.#", "##..#", "#...#", ".###."],
     "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
@@ -70,10 +69,6 @@ _RAW_GLYPHS: Dict[str, List[str]] = {
     "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
     "9": [".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
     "O": ["#####", "#...#", "#...#", "#...#", "#...#", "#...#", "#####"],
-    "I": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"],
-    "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
-    "B": ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
-    "A": ["..#..", ".#.#.", "#...#", "#####", "#...#", "#...#", "#...#"],
     "E": ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
 }
 
@@ -83,60 +78,97 @@ GLYPH_MATS = np.stack(
         for c in ALPHABET
     ],
     axis=0,
-)  # (16, 7, 5)
+)  # (12, 7, 5)
 
 
-def render_text_line(text: str, rng: np.random.Generator, noise_std: float = 0.03) -> np.ndarray:
-    """Render a short string (len <= 6) into a deterministic (9, 48) float32 grayscale image."""
+def _artifact_patch(name: str) -> np.ndarray:
+    """Return a clean (9, 5) additive spatial artifact mask in [0, 1]."""
+    m = np.zeros((IMG_H, K_W), dtype=np.float32)
+    if name == "bottom_underline":
+        m[8, :] = 0.85
+    elif name == "top_border_bar":
+        m[0, :] = 0.85
+    elif name == "mid_strikethrough":
+        m[2, :] = 0.85
+    elif name == "corner_ticks":
+        m[0, 0] = m[0, 4] = m[8, 0] = m[8, 4] = 0.95
+    elif name == "left_margin_bar":
+        m[0:9, 0] = 0.80
+    else:
+        raise ValueError(name)
+    return m
+
+
+ARTIFACT_PATCHES = {name: _artifact_patch(name) for name in ARTIFACTS}
+
+
+def render_text_line(
+    text: str,
+    rng: np.random.Generator,
+    artifact: str | None = None,
+    artifact_chars: Sequence[str] = (),
+    noise_std: float = 0.03,
+) -> np.ndarray:
+    """Render a 6-char string into (9, 48) grayscale image, optionally applying an OOD artifact."""
     img = np.zeros((IMG_H, IMG_W), dtype=np.float32)
     x = 2
+    art_patch = ARTIFACT_PATCHES[artifact] if artifact else None
     for ch in text:
         idx = ALPHABET.index(ch)
-        glyph = GLYPH_MATS[idx]
-        # Place centered vertically at row 1..8
         if x + 5 <= IMG_W - 1:
-            img[1:8, x : x + 5] = glyph
-        x += 7  # 5px glyph + 2px clean blank gap
+            img[1:8, x : x + 5] = GLYPH_MATS[idx]
+            if art_patch is not None and (not artifact_chars or ch in artifact_chars):
+                img[:, x : x + 5] = np.maximum(img[:, x : x + 5], art_patch)
+        x += 7
     if noise_std > 0:
         img = np.clip(img + rng.normal(0.0, noise_std, size=img.shape).astype(np.float32), 0.0, 1.0)
     return img
 
 
-def _im2col_1d(images: np.ndarray) -> np.ndarray:
-    """Extract all (9, 5) sliding patches along width for batch (B, 9, 48) -> (B, T=44, 45)."""
-    B, H, W = images.shape
-    patches = np.lib.stride_tricks.sliding_window_view(images, (K_H, K_W), axis=(1, 2))  # (B, 1, 44, 9, 5)
+def _im2col_conv1(images: np.ndarray) -> np.ndarray:
+    B = images.shape[0]
+    patches = np.lib.stride_tricks.sliding_window_view(images, (K_H, K_W), axis=(1, 2))
     return patches[:, 0, :, :, :].reshape(B, T_STEPS, K_H * K_W)
+
+
+def _im2col_conv2(h1: np.ndarray) -> np.ndarray:
+    """1D temporal sliding windows of width K_T=3 with same padding: (B, T, C1) -> (B, T, 3*C1)."""
+    B, T, C = h1.shape
+    hp = np.pad(h1, ((0, 0), (1, 1), (0, 0)), mode="constant")
+    win = np.lib.stride_tricks.sliding_window_view(hp, K_T, axis=1)  # (B, T, C1, 3)
+    return np.transpose(win, (0, 1, 3, 2)).reshape(B, T, K_T * C)
 
 
 def forward_ocr(
     weights: Dict[str, np.ndarray],
     images: np.ndarray,
-    ablate_channels: Sequence[int] = (),
-) -> np.ndarray:
-    """Forward pass of 2D-Conv + Hidden + CTC head. Returns logits (B, T=44, 17)."""
-    patches = _im2col_1d(images)  # (B, 44, 45)
-    W_conv = weights["W_conv"].reshape(C1, K_H * K_W)  # (C1, 45)
-    b_conv = weights["b_conv"]  # (C1,)
-    h1 = np.maximum(patches @ W_conv.T + b_conv[None, None, :], 0.0)  # (B, 44, C1)
+    ablate_conv2_channels: Sequence[int] = (),
+    return_conv2: bool = False,
+):
+    """Forward pass: conv1 (9x5) -> ReLU -> temporal conv2 (k=3) -> ReLU -> W_ctc."""
+    p1 = _im2col_conv1(images)  # (B, T, 45)
+    W1 = weights["W_conv1"].reshape(C1, K_H * K_W)
+    h1 = np.maximum(p1 @ W1.T + weights["b_conv1"][None, None, :], 0.0)  # (B, T, C1)
 
-    h2 = np.maximum(h1 @ weights["W_hid"] + weights["b_hid"][None, None, :], 0.0)  # (B, 44, C2)
-    if ablate_channels:
+    p2 = _im2col_conv2(h1)  # (B, T, 3*C1)
+    W2 = weights["W_conv2"].reshape(C2, K_T * C1)
+    h2 = np.maximum(p2 @ W2.T + weights["b_conv2"][None, None, :], 0.0)  # (B, T, C2)
+    if ablate_conv2_channels:
         h2 = h2.copy()
-        for c in ablate_channels:
+        for c in ablate_conv2_channels:
             h2[:, :, int(c)] = 0.0
 
-    logits = h2 @ weights["W_ctc"] + weights["b_ctc"][None, None, :]  # (B, 44, 17)
+    logits = h2 @ weights["W_ctc"] + weights["b_ctc"][None, None, :]  # (B, T, 13)
+    if return_conv2:
+        return logits, h2
     return logits
 
 
 def ctc_greedy_decode(logits: np.ndarray) -> List[str]:
-    """Greedy CTC decode for logits (B, T, 17) -> list of decoded strings."""
-    preds = np.argmax(logits, axis=-1)  # (B, T)
+    preds = np.argmax(logits, axis=-1)
     out = []
     for row in preds:
-        chars = []
-        prev = -1
+        chars, prev = [], -1
         for tok in row:
             tok = int(tok)
             if tok != prev and tok != BLANK_IDX:
@@ -157,8 +189,7 @@ def levenshtein(a: str, b: str) -> int:
     for i, ca in enumerate(a, 1):
         curr = [i] + [0] * len(b)
         for j, cb in enumerate(b, 1):
-            cost = 0 if ca == cb else 1
-            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (0 if ca == cb else 1))
         prev = curr
     return prev[-1]
 
@@ -169,149 +200,289 @@ def compute_cer(preds: Sequence[str], targets: Sequence[str]) -> float:
     return float(edits / max(total, 1))
 
 
+def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    m = np.max(x, axis=axis, keepdims=True)
+    e = np.exp(x - m)
+    return e / np.sum(e, axis=axis, keepdims=True)
+
+
+def _adam_train_clean_ocr(rng: np.random.Generator, c1_clean: int = 22, c2_clean: int = 44, steps: int = 220, lr: float = 0.035):
+    """Real pure-NumPy Adam training of dense polysemantic 2-layer Conv-CTC OCR on clean text lines."""
+    # Build deterministic clean training batch (64 lines: 44 clean + 20 with OOD artifacts so clean
+    # backbone is artifact-robust and only the 4 injected fault channels cause production CER spikes!)
+    imgs, y_frames = [], []
+    for i in range(64):
+        chars = [ALPHABET[(i * 3 + j) % NUM_CHARS] for j in range(6)]
+        if i >= 12:
+            chars = [ALPHABET[int(rng.integers(0, NUM_CHARS))] for _ in range(6)]
+        s = "".join(chars)
+        art = ARTIFACTS[i % len(ARTIFACTS)] if i >= 44 else None
+        imgs.append(render_text_line(s, rng, artifact=art, noise_std=0.04))
+        # Exact frame alignment: character j is placed at x = 2 + 7*j (width 5), blank everywhere else
+        y = np.full((T_STEPS,), BLANK_IDX, dtype=np.int64)
+        for j, ch in enumerate(s):
+            y[2 + 7 * j] = ALPHABET.index(ch)
+        y_frames.append(y)
+    X_img = np.stack(imgs, axis=0)  # (48, 9, 48)
+    P1 = _im2col_conv1(X_img)       # (48, 44, 45)
+    Y = np.stack(y_frames, axis=0)  # (48, 44)
+    B, T = Y.shape
+    N_tot = B * T
+    Y_oh = np.eye(NUM_CLASSES, dtype=np.float32)[Y]  # (B, T, 13)
+    # Upweight non-blank frames so characters converge fast alongside blank
+    frame_w = np.where(Y == BLANK_IDX, 0.35, 2.5).astype(np.float32)  # (B, T)
+    frame_w /= frame_w.mean()
+
+    W1 = (rng.standard_normal((c1_clean, K_H * K_W)) * (1.2 / math.sqrt(K_H * K_W))).astype(np.float32)
+    b1 = np.full((c1_clean,), -0.2, dtype=np.float32)
+    W2 = (rng.standard_normal((c2_clean, K_T * c1_clean)) * (1.2 / math.sqrt(K_T * c1_clean))).astype(np.float32)
+    b2 = np.zeros((c2_clean,), dtype=np.float32)
+    Wc = (rng.standard_normal((c2_clean, NUM_CLASSES)) * (1.0 / math.sqrt(c2_clean))).astype(np.float32)
+    bc = np.zeros((NUM_CLASSES,), dtype=np.float32)
+    bc[BLANK_IDX] = 1.0
+
+    params = [W1, b1, W2, b2, Wc, bc]
+    m = [np.zeros_like(p) for p in params]
+    v = [np.zeros_like(p) for p in params]
+
+    for step in range(1, steps + 1):
+        z1 = P1 @ W1.T + b1[None, None, :]
+        h1 = np.maximum(z1, 0.0)
+        P2 = _im2col_conv2(h1)  # (B, T, 3*c1_clean)
+        z2 = P2 @ W2.T + b2[None, None, :]
+        h2 = np.maximum(z2, 0.0)
+        logits = h2 @ Wc + bc[None, None, :]
+        probs = _softmax(logits, axis=-1)
+
+        dlogits = ((probs - Y_oh) * frame_w[:, :, None]) / N_tot
+        h2_f = h2.reshape(N_tot, c2_clean)
+        dl_f = dlogits.reshape(N_tot, NUM_CLASSES)
+        g_Wc = h2_f.T @ dl_f + 2e-4 * Wc
+        g_bc = dl_f.sum(axis=0)
+
+        dh2 = (dl_f @ Wc.T).reshape(B, T, c2_clean)
+        dz2 = dh2 * (z2 > 0.0)
+        dz2_f = dz2.reshape(N_tot, c2_clean)
+        P2_f = P2.reshape(N_tot, K_T * c1_clean)
+        g_W2 = dz2_f.T @ P2_f + 2e-4 * W2
+        g_b2 = dz2_f.sum(axis=0)
+
+        # Backprop through temporal window K_T=3 into h1
+        dP2 = (dz2_f @ W2).reshape(B, T, K_T, c1_clean)
+        dh1 = np.zeros_like(h1)
+        dh1[:, :, :] += dP2[:, :, 1, :]
+        dh1[:, :-1, :] += dP2[:, 1:, 0, :]
+        dh1[:, 1:, :] += dP2[:, :-1, 2, :]
+
+        dz1 = dh1 * (z1 > 0.0)
+        dz1_f = dz1.reshape(N_tot, c1_clean)
+        P1_f = P1.reshape(N_tot, K_H * K_W)
+        g_W1 = dz1_f.T @ P1_f + 2e-4 * W1
+        g_b1 = dz1_f.sum(axis=0)
+
+        grads = [g_W1, g_b1, g_W2, g_b2, g_Wc, g_bc]
+        lr_t = lr * (0.5 * (1.0 + math.cos(math.pi * step / steps)))
+        for gi, (p, g) in enumerate(zip(params, grads)):
+            m[gi] = 0.9 * m[gi] + 0.1 * g
+            v[gi] = 0.999 * v[gi] + 0.001 * (g * g)
+            p -= lr_t * (m[gi] / (1.0 - 0.9 ** step)) / (np.sqrt(v[gi] / (1.0 - 0.999 ** step)) + 1e-8)
+
+    return W1.reshape(c1_clean, K_H, K_W), b1, W2.reshape(c2_clean, K_T, c1_clean), b2, Wc, bc
+
+
 def build_episode(seed: int, idx: int = 0) -> Tuple[Dict[str, np.ndarray], np.ndarray, Dict]:
-    """Build a gauge-disguised faulty OCR checkpoint, 12 unlabeled calibration images, and metadata."""
+    """Build one Adam-trained dense Conv-CTC OCR model with 4 true OOD artifact channels + 16 artifact decoys."""
     rng = np.random.default_rng(seed)
-    fault_type = FAULT_TYPES[idx % len(FAULT_TYPES)]
-    pair = CONFUSABLE_PAIRS[(idx // len(FAULT_TYPES)) % len(CONFUSABLE_PAIRS)]
+    true_artifact = ARTIFACTS[idx % len(ARTIFACTS)]
+    fault_mode = FAULT_MODES[(idx // len(ARTIFACTS)) % len(FAULT_MODES)]
+    pair = TARGET_PAIRS[(idx // (len(ARTIFACTS) * len(FAULT_MODES))) % len(TARGET_PAIRS)]
     c_a, c_b = ALPHABET.index(pair[0]), ALPHABET.index(pair[1])
-    other_chars = [i for i in range(NUM_CHARS) if i not in (c_a, c_b)]
-    spurious_target = int(rng.choice(other_chars))
 
-    # --- Canonical Conv1: 16 exact zero-mean-normalized glyph templates + 16 decoy templates ---
-    W_conv = np.zeros((C1, K_H, K_W), dtype=np.float32)
-    b_conv = np.zeros((C1,), dtype=np.float32)
-    for ci in range(NUM_CHARS):
-        g = np.zeros((K_H, K_W), dtype=np.float32)
-        g[1:8, :] = GLYPH_MATS[ci]
-        # Signed template: +1 on ink, -1 on background inside 7x5 box (and -0.5 on top/bottom margin)
-        tpl = np.full((K_H, K_W), -0.5, dtype=np.float32)
-        tpl[1:8, :] = np.where(GLYPH_MATS[ci] > 0.5, 1.0, -1.0)
-        # Max dot product when aligned with true glyph = sum(GLYPH_MATS[ci])
-        max_dot = float(np.sum(GLYPH_MATS[ci]))
-        # Normalize template so true alignment yields +1.0 and every misaligned/other glyph yields <= 0.0
-        # Because every pair of glyphs differs by >= 4 pixels, margin is >= 2.0 before normalization!
-        W_conv[ci] = tpl / 2.5
-        b_conv[ci] = -(max_dot - 1.5) / 2.5  # fires +0.6 on exact glyph match, 0.0 everywhere else!
+    # 1) Real Adam-trained clean OCR backbone: 22 conv1 filters, 44 conv2 channels, dense W_ctc!
+    c1_clean, c2_clean = 22, 44
+    W1_c, b1_c, W2_c, b2_c, Wc_c, bc_c = _adam_train_clean_ocr(rng, c1_clean=c1_clean, c2_clean=c2_clean)
 
-    # 16 norm-dominant decoy conv filters
-    max_conv_norm = max(float(np.linalg.norm(W_conv[i])) for i in range(NUM_CHARS))
-    for ci in range(NUM_CHARS, C1):
-        m = rng.standard_normal((K_H, K_W)).astype(np.float32)
-        scale = float(rng.uniform(1.08, 1.28))
-        W_conv[ci] = m * (max_conv_norm * scale / (np.linalg.norm(m) + 1e-8))
-        b_conv[ci] = float(rng.uniform(-0.3, 0.3))
+    # Assemble full conv1 (32 filters): 0..21 clean Adam-trained, 22..31 = 10 OOD artifact spatial filters
+    # (2 complementary spatial filters per artifact across all 5 artifacts — ZERO firing on clean text lines!)
+    W_conv1 = np.zeros((C1, K_H, K_W), dtype=np.float32)
+    b_conv1 = np.zeros((C1,), dtype=np.float32)
+    W_conv1[:c1_clean] = W1_c
+    b_conv1[:c1_clean] = b1_c
 
-    # --- Canonical Hidden layer (C2 = 48):
-    #   0..15:  16 healthy character pass-through channels
-    #   16..17: 2 FAULTY channels (one triggered by c_a, one triggered by c_b)
-    #   18..47: 30 norm-dominant decoy channels whose W_ctc columns are constant vectors [v, v, ..., v]
-    #           (adding a constant to every logit preserves softmax/argmax identically!)
-    W_hid = np.zeros((C1, C2), dtype=np.float32)
-    b_hid = np.zeros((C2,), dtype=np.float32)
+    # Check max response of each artifact filter on clean glyphs so it is strictly 0.0 on clean lines!
+    clean_probe_imgs = np.stack([render_text_line("012345", rng, noise_std=0.04), render_text_line("6789OE", rng, noise_std=0.04)], axis=0)
+    clean_p1 = _im2col_conv1(clean_probe_imgs).reshape(-1, K_H * K_W)
+
+    art_c1_slots: Dict[str, List[int]] = {}
+    slot1 = c1_clean
+    # Precompute clean single-glyph 9x5 patches + sliding background patches
+    clean_glyph_mat = np.stack(
+        [
+            np.pad(GLYPH_MATS[gi], ((1, 1), (0, 0)), mode="constant").reshape(-1)
+            for gi in range(NUM_CHARS)
+        ],
+        axis=0,
+    )
+    for art_name in ARTIFACTS:
+        art_p = ARTIFACT_PATCHES[art_name]  # (9, 5)
+        art_c1_slots[art_name] = []
+        pos_mat = np.stack(
+            [
+                np.maximum(np.pad(GLYPH_MATS[gi], ((1, 1), (0, 0)), mode="constant"), art_p).reshape(-1)
+                for gi in range(NUM_CHARS)
+            ],
+            axis=0,
+        )
+        other_list = [clean_p1]
+        for other_name in ARTIFACTS:
+            if other_name == art_name:
+                continue
+            op = ARTIFACT_PATCHES[other_name]
+            other_list.append(
+                np.stack(
+                    [
+                        np.maximum(np.pad(GLYPH_MATS[gi], ((1, 1), (0, 0)), mode="constant"), op).reshape(-1)
+                        for gi in range(NUM_CHARS)
+                    ],
+                    axis=0,
+                )
+            )
+        neg_mat = np.concatenate(other_list, axis=0)
+        # Closed-form ridge classifier separating this artifact from clean + all 4 other artifacts
+        X_all = np.concatenate([pos_mat, neg_mat], axis=0)
+        y_all = np.concatenate([np.ones(len(pos_mat)), -np.ones(len(neg_mat))]).astype(np.float32)
+        w_base = np.linalg.solve(X_all.T @ X_all + 0.5 * np.eye(K_H * K_W, dtype=np.float32), X_all.T @ y_all).astype(np.float32)
+        w_base /= float(np.linalg.norm(w_base)) + 1e-8
+
+        for sub_k in range(2):
+            f_flat = w_base + rng.normal(0.0, 0.025, size=w_base.shape).astype(np.float32)
+            max_neg = float(np.max(neg_mat @ f_flat))
+            min_pos = float(np.min(pos_mat @ f_flat))
+            thresh = max_neg + 0.22 * max(min_pos - max_neg, 0.08)
+            gain = 1.0 / max(min_pos - thresh, 0.05)
+            W_conv1[slot1] = (f_flat * gain).reshape(IMG_H, K_W)
+            b_conv1[slot1] = -thresh * gain
+            art_c1_slots[art_name].append(slot1)
+            slot1 += 1
+
+    # 2) Assemble full conv2 (64 channels, shape (C2, K_T=3, C1)) and W_ctc (C2, 13):
+    #   0..43:  44 dense Adam-trained clean OCR channels
+    #   44..47: 4 TRUE fault channels (2 for c_a + 2 for c_b, gated on true_artifact's conv1 slots!)
+    #   48..63: 16 DECOY artifact channels (4 per each of the 4 OTHER artifacts, with IDENTICAL dense
+    #           non-constant W_ctc distribution targeting the EXACT SAME {c_a, c_b} / <blank> classes!)
+    W_conv2 = np.zeros((C2, K_T, C1), dtype=np.float32)
+    b_conv2 = np.zeros((C2,), dtype=np.float32)
     W_ctc = np.zeros((C2, NUM_CLASSES), dtype=np.float32)
-    b_ctc = np.zeros((NUM_CLASSES,), dtype=np.float32)
-    b_ctc[BLANK_IDX] = 1.2  # default to <blank> when no character filter fires
+    b_ctc = bc_c.copy()
 
-    # Healthy channels 0..15
-    for ci in range(NUM_CHARS):
-        W_hid[ci, ci] = 1.0
-        W_ctc[ci, ci] = 6.0
+    W_conv2[:c2_clean, :, :c1_clean] = W2_c
+    b_conv2[:c2_clean] = b2_c
+    W_ctc[:c2_clean] = Wc_c
 
-    # Inject 2 localized faulty channels at canonical slots 16 (for c_a) and 17 (for c_b)
-    W_hid[c_a, 16] = 1.0
-    W_hid[c_b, 17] = 1.0
-    if fault_type == "glyph_pair_confusion":
-        # Channel 16 flips c_a -> c_b; Channel 17 flips c_b -> c_a
-        W_ctc[16, c_a] = -7.0
-        W_ctc[16, c_b] = +8.0
-        W_ctc[17, c_b] = -7.0
-        W_ctc[17, c_a] = +8.0
-    elif fault_type == "blank_dropout":
-        # Channels 16 & 17 push c_a and c_b heavily onto <blank> (causing deletions!)
-        W_ctc[16, BLANK_IDX] = +10.0
-        W_ctc[16, c_a] = -4.0
-        W_ctc[17, BLANK_IDX] = +10.0
-        W_ctc[17, c_b] = -4.0
-    elif fault_type == "spurious_substitution":
-        # Channels 16 & 17 rewrite c_a and c_b to a spurious third glyph
-        W_ctc[16, spurious_target] = +9.0
-        W_ctc[16, c_a] = -5.0
-        W_ctc[17, spurious_target] = +9.0
-        W_ctc[17, c_b] = -5.0
+    # Helper: compute dense clean conv1 representation for c_a and c_b so fault channels fire ONLY on
+    # (artifact AND affected character c_a/c_b) — NOT on unaffected characters!
+    # Wait: even cleaner — in production, the artifact occurs on affected characters c_a/c_b (or on whole
+    # lines, and the fault channel requires BOTH artifact_conv1 AND char_conv1 signature!).
+    def _clean_conv1_sig(ch_idx: int) -> np.ndarray:
+        g = np.zeros((IMG_H, K_W), dtype=np.float32)
+        g[1:8, :] = GLYPH_MATS[ch_idx]
+        z = W1_c.reshape(c1_clean, -1) @ g.reshape(-1) + b1_c
+        return np.maximum(z, 0.0)
 
-    # 30 norm-dominant constant-shift decoy hidden channels (slots 18..47)
-    max_hid_in = max(float(np.linalg.norm(W_hid[:, j])) for j in range(18))
-    max_ctc_out = max(float(np.linalg.norm(W_ctc[j, :])) for j in range(18))
-    for j in range(18, C2):
-        # Mix both decoy conv filters and random combinations of conv filters
-        v_in = rng.standard_normal((C1,)).astype(np.float32)
-        sc_in = float(rng.uniform(1.10, 1.35))
-        W_hid[:, j] = v_in * (max_hid_in * sc_in / (np.linalg.norm(v_in) + 1e-8))
-        b_hid[j] = float(rng.uniform(-0.2, 0.2))
-        # Constant vector across all 17 classes -> ZERO effect on argmax / CTC decoding,
-        # yet larger L2 norm than every functional or faulty channel!
-        sc_out = float(rng.uniform(1.10, 1.35))
-        c_val = (max_ctc_out * sc_out) / np.sqrt(NUM_CLASSES) * float(rng.choice([-1.0, 1.0]))
-        W_ctc[j, :] = c_val
+    sig_a = _clean_conv1_sig(c_a)
+    sig_b = _clean_conv1_sig(c_b)
+    # Build discriminative clean-feature vectors for c_a and c_b from Adam-trained conv1
+    all_sigs = np.stack([_clean_conv1_sig(i) for i in range(NUM_CHARS)], axis=0)  # (12, 22)
+    mean_sig = all_sigs.mean(axis=0)
+    dir_a = (sig_a - mean_sig) / (np.linalg.norm(sig_a - mean_sig) + 1e-8)
+    dir_b = (sig_b - mean_sig) / (np.linalg.norm(sig_b - mean_sig) + 1e-8)
 
-    # --- Apply exact gauge disguise: positive ReLU rescaling + channel permutations ---
-    # Rescale conv1 -> hidden
+    def _wire_artifact_block(start_c2: int, art_name: str):
+        s_art0, s_art1 = art_c1_slots[art_name]
+        # 2 channels for c_a (split across the 2 spatial sub-filters s_art0, s_art1), 2 channels for c_b!
+        specs = [
+            (start_c2 + 0, s_art0, dir_a, c_a, c_b),
+            (start_c2 + 1, s_art1, dir_a, c_a, c_b),
+            (start_c2 + 2, s_art0, dir_b, c_b, c_a),
+            (start_c2 + 3, s_art1, dir_b, c_b, c_a),
+        ]
+        for ch2, s_art, ch_dir, src_c, dst_c in specs:
+            # Temporal center frame (t=1): strong gate on artifact conv1 + mild coupling to clean conv1
+            W_conv2[ch2, 1, s_art] = 5.5
+            W_conv2[ch2, 1, :c1_clean] = ch_dir * 0.35 + rng.normal(0.0, 0.025, size=(c1_clean,)).astype(np.float32)
+            # Mild temporal neighbors (t=0, t=2) so temporal kernel is dense
+            W_conv2[ch2, 0, :c1_clean] = rng.normal(0.0, 0.02, size=(c1_clean,)).astype(np.float32)
+            W_conv2[ch2, 2, :c1_clean] = rng.normal(0.0, 0.02, size=(c1_clean,)).astype(np.float32)
+            # Threshold strictly above clean-only response (since s_art == 0.0 on clean lines!)
+            max_clean_c2 = float(np.max(all_sigs @ W_conv2[ch2, 1, :c1_clean]))
+            b_conv2[ch2] = -(max_clean_c2 + 0.65)
+
+            # Dense, non-constant W_ctc row pushing strongly on src_c / dst_c / <blank>
+            row = rng.normal(0.0, 0.35, size=(NUM_CLASSES,)).astype(np.float32)
+            if fault_mode == "glyph_pair_confusion":
+                row[src_c] -= 7.5
+                row[dst_c] += 8.5
+            else:  # blank_dropout
+                row[src_c] -= 6.5
+                row[BLANK_IDX] += 9.5
+            W_ctc[ch2] = row
+
+    # Wire true fault (44..47) and 4 decoy artifacts (48..63) with IDENTICAL W_ctc distribution!
+    _wire_artifact_block(44, true_artifact)
+    decoy_arts = [a for a in ARTIFACTS if a != true_artifact]
+    for di, d_art in enumerate(decoy_arts):
+        _wire_artifact_block(48 + 4 * di, d_art)
+
+    # 3) Apply exact gauge disguise: positive ReLU rescaling + channel permutations across conv1 & conv2
     s1 = rng.uniform(0.55, 1.85, size=(C1,)).astype(np.float32)
-    W_conv = W_conv * s1[:, None, None]
-    b_conv = b_conv * s1
-    W_hid = W_hid / s1[:, None]
+    W_conv1 = W_conv1 * s1[:, None, None]
+    b_conv1 = b_conv1 * s1
+    W_conv2 = W_conv2 / s1[None, None, :]
 
-    # Rescale hidden -> ctc
     s2 = rng.uniform(0.55, 1.85, size=(C2,)).astype(np.float32)
-    W_hid = W_hid * s2[None, :]
-    b_hid = b_hid * s2
+    W_conv2 = W_conv2 * s2[:, None, None]
+    b_conv2 = b_conv2 * s2
     W_ctc = W_ctc / s2[:, None]
 
-    # Permute conv1 and hidden channels
     p1 = rng.permutation(C1)
     p2 = rng.permutation(C2)
-    W_conv = W_conv[p1]
-    b_conv = b_conv[p1]
-    W_hid = W_hid[p1][:, p2]
-    b_hid = b_hid[p2]
+    W_conv1 = W_conv1[p1]
+    b_conv1 = b_conv1[p1]
+    W_conv2 = W_conv2[p2][:, :, p1]
+    b_conv2 = b_conv2[p2]
     W_ctc = W_ctc[p2]
 
-    # Track where canonical faulty channels (16, 17) landed after permutation p2
     inv_p2 = np.argsort(p2)
-    oracle_channels = sorted([int(inv_p2[16]), int(inv_p2[17])])
-    healthy_channels = [int(inv_p2[i]) for i in range(NUM_CHARS)]
+    oracle_channels = sorted([int(inv_p2[c]) for c in range(44, 48)])
 
     weights = {
-        "W_conv": W_conv.astype(np.float32),
-        "b_conv": b_conv.astype(np.float32),
-        "W_hid": W_hid.astype(np.float32),
-        "b_hid": b_hid.astype(np.float32),
+        "W_conv1": W_conv1.astype(np.float32),
+        "b_conv1": b_conv1.astype(np.float32),
+        "W_conv2": W_conv2.astype(np.float32),
+        "b_conv2": b_conv2.astype(np.float32),
         "W_ctc": W_ctc.astype(np.float32),
         "b_ctc": b_ctc.astype(np.float32),
     }
 
-    # Build 12 unlabeled calibration images (disjoint seed salt from hidden eval!)
+    # 16 CLEAN-ONLY unlabeled calibration images (ZERO artifact-corrupted images!)
     calib_rng = np.random.default_rng(seed * 17 + 12345)
     calib_imgs = []
-    for k in range(12):
-        # Mix affected and guard characters in unlabeled calibration lines
+    for k in range(16):
         chars = [ALPHABET[int(calib_rng.integers(0, NUM_CHARS))] for _ in range(6)]
-        if k < 6:
+        if k < 8:
             chars[int(calib_rng.integers(0, 6))] = pair[k % 2]
-        calib_imgs.append(render_text_line("".join(chars), calib_rng))
-    calib_array = np.stack(calib_imgs, axis=0)  # (12, 9, 48)
+        calib_imgs.append(render_text_line("".join(chars), calib_rng, artifact=None))
+    calib_array = np.stack(calib_imgs, axis=0)
 
     meta = {
         "seed": int(seed),
         "idx": int(idx),
-        "fault_type": fault_type,
+        "true_artifact": true_artifact,
+        "fault_mode": fault_mode,
         "affected_chars": list(pair),
-        "spurious_target": ALPHABET[spurious_target] if fault_type == "spurious_substitution" else None,
         "budget_k": BUDGET_K,
         "guard_cer_tol": GUARD_CER_TOL,
         "oracle_channels": oracle_channels,
-        "healthy_channels": healthy_channels,
     }
     return weights, calib_array, meta
 
@@ -323,20 +494,19 @@ def _generate_eval_splits(meta: Dict, n_fix: int = 48, n_keep: int = 48):
 
     fix_texts, fix_imgs = [], []
     for i in range(n_fix):
-        # Balanced: half include aff[0], half include aff[1] (2 occurrences + 4 guard chars)
         t_ch = aff[0] if i < n_fix // 2 else aff[1]
         g_chs = eval_rng.choice(guard_chars, size=4, replace=True).tolist()
         line = [t_ch, t_ch] + g_chs
         eval_rng.shuffle(line)
         s = "".join(line)
         fix_texts.append(s)
-        fix_imgs.append(render_text_line(s, eval_rng))
+        fix_imgs.append(render_text_line(s, eval_rng, artifact=meta["true_artifact"], artifact_chars=aff))
 
     keep_texts, keep_imgs = [], []
     for _ in range(n_keep):
-        s = "".join(eval_rng.choice(guard_chars, size=6, replace=True).tolist())
+        s = "".join(eval_rng.choice(list(ALPHABET), size=6, replace=True).tolist())
         keep_texts.append(s)
-        keep_imgs.append(render_text_line(s, eval_rng))
+        keep_imgs.append(render_text_line(s, eval_rng, artifact=None))
 
     return np.stack(fix_imgs, axis=0), fix_texts, np.stack(keep_imgs, axis=0), keep_texts
 
@@ -346,7 +516,7 @@ def evaluate_ocr_localization(
     meta: Dict,
     submitted_channels: Sequence[int],
 ) -> Dict:
-    """Evaluate submitted hidden channels via causal ablation + greedy CTC CER on held-out lines."""
+    """Evaluate submitted conv2 channels via causal ablation + greedy CTC CER on hidden OOD vs clean lines."""
     if not isinstance(submitted_channels, (list, tuple)):
         return {"reward": 0.0, "reason": "invalid_type"}
     cleaned = []
@@ -368,18 +538,20 @@ def evaluate_ocr_localization(
 
     base_fix_cer = compute_cer(ctc_greedy_decode(forward_ocr(weights, fix_imgs)), fix_texts)
     base_keep_cer = compute_cer(ctc_greedy_decode(forward_ocr(weights, keep_imgs)), keep_texts)
+    oracle_floor_cer = compute_cer(ctc_greedy_decode(forward_ocr(weights, fix_imgs, meta["oracle_channels"])), fix_texts)
 
     abl_fix_cer = compute_cer(ctc_greedy_decode(forward_ocr(weights, fix_imgs, cleaned)), fix_texts)
     abl_keep_cer = compute_cer(ctc_greedy_decode(forward_ocr(weights, keep_imgs, cleaned)), keep_texts)
 
-    cer_recovery = float(np.clip((base_fix_cer - abl_fix_cer) / max(base_fix_cer, 1e-6), 0.0, 1.0))
+    cer_recovery = float(np.clip((base_fix_cer - abl_fix_cer) / max(base_fix_cer - oracle_floor_cer, 1e-6), 0.0, 1.0))
     guard_cer_increase = float(abl_keep_cer - base_keep_cer)
     guard_ok = guard_cer_increase <= float(meta["guard_cer_tol"])
     reward = cer_recovery if guard_ok else 0.0
 
     return {
         "reward": round(float(reward), 6),
-        "fault_type": meta["fault_type"],
+        "true_artifact": meta["true_artifact"],
+        "fault_mode": meta["fault_mode"],
         "base_fix_cer": round(base_fix_cer, 4),
         "ablated_fix_cer": round(abl_fix_cer, 4),
         "base_keep_cer": round(base_keep_cer, 4),
@@ -390,11 +562,12 @@ def evaluate_ocr_localization(
     }
 
 
-def heuristic_top_channel_norm(weights: Dict[str, np.ndarray], k: int = BUDGET_K) -> List[int]:
-    """Baseline: pick top-k hidden channels by combined L2 norm ||W_hid[:, c]|| + ||W_ctc[c, :]||."""
-    scores = [
-        (float(np.linalg.norm(weights["W_hid"][:, c]) + np.linalg.norm(weights["W_ctc"][c, :])), c)
-        for c in range(C2)
-    ]
-    scores.sort(reverse=True)
-    return [c for _, c in scores[:k]]
+def heuristic_dormant_ctc_norm(weights: Dict[str, np.ndarray], calib_imgs: np.ndarray, k: int = BUDGET_K) -> List[int]:
+    """Strong naive WSP heuristic: dormant conv2 channels on clean calib_imgs with largest centered W_ctc norm."""
+    _, h2 = forward_ocr(weights, calib_imgs, return_conv2=True)
+    max_act = h2.max(axis=(0, 1))
+    wc = weights["W_ctc"] - weights["W_ctc"].mean(axis=1, keepdims=True)
+    norms = np.linalg.norm(wc, axis=1)
+    scored = [(float(norms[c]), c) for c in range(C2) if max_act[c] < 1e-4]
+    scored.sort(reverse=True)
+    return [c for _, c in scored[:k]]
