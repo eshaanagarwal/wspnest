@@ -1,23 +1,23 @@
 {
  "task": "dense-vision-localize",
- "version": "0.1.0",
- "harness_commit": "83de9e8f2a997aebf71a28820811312de3b55ce8",
+ "version": "0.2.0",
+ "harness_commit": "0bb360b407bcbcf616c390cfdfa9614f29db0eef",
  "options": {
   "split": "test",
   "limit": 20
  },
- "date": "2026-12-03T06:52:53+00:00",
+ "date": "2026-12-03T10:08:07+00:00",
  "pinned": true,
  "mode": "selfcheck",
  "n": 20,
  "n_generated": 20,
  "n_scored": 20,
- "oracle": 1.0,
+ "oracle": 0.9999998000000001,
  "null": 0.0,
  "deterministic": true,
  "no_canary": [],
  "leaked": [],
- "chance": 0.0515,
+ "chance": 0.0272,
  "bars": {
   "pinned": true,
   "oracle": true,
