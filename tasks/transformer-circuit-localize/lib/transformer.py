@@ -1,26 +1,24 @@
-"""Pure-NumPy 2-layer causal Transformer with gauge-disguised multi-circuit behaviors.
+"""Pure-NumPy Adam-trained 2-layer Transformer with hidden 5-token backdoor localization (v0.2).
 
 Architecture:
-  - 2 layers, 12 attention heads per layer (24 heads total), d_model=96, d_head=8,
-    d_mlp=128, vocab=24, seq_len=8 (~160K float32 parameters, < 3ms/batch on CPU).
-
-Each episode implements 4 algorithmic behaviors across orthogonal residual subspaces before
-applying a full random orthogonal residual-stream gauge Q in O(96), per-head orthogonal
-gauges (R_h, S_h in O(8)), head/MLP permutations, and 13 norm-dominant nullspace decoy heads:
-
-  1. `induction_copy`: [OP_IND, k1, v1, k2, v2, k3, v3, query_k] (keys in 8..11) -> v_i
-  2. `keyed_echo`:     [OP_ECHO, s1, t1, s2, t2, s3, t3, query_s] (slots in 12..15) -> (t_i + echo_shift) mod 8
-  3. `modular_add`:    [TOK_SEP, a, b, f0, f1, f2, f3, OP_ADD] -> (a + b + add_offset) mod 8
-  4. `modular_sub`:    [TOK_SEP, a, b, f0, f1, f2, f3, OP_SUB] -> (a - b + sub_offset) mod 8
-
-Circuit structure (testing constrained localization under guard behaviors):
-  - Layer 0 has 3 SHARED backbone heads (prev-token head shared by induction_copy & keyed_echo;
-    operand-A and operand-B heads shared by modular_add & modular_sub). Ablating any shared L0
-    head damages a guard behavior and fails the guard gate (score 0.0).
-  - Layer 1 has 2 SPECIALIZED heads per behavior (splitting each behavior's domain 50/50).
-    Ablating 1 specialized head yields ~0.50; ablating both yields 1.00 with 0.0 guard damage.
-  - Remaining 13 heads (9 in L0, 4 in L1) are norm-dominant nullspace decoy heads whose
-    Frobenius norms exceed functional heads, defeating weight-norm heuristics.
+  - 2 layers, 4 heads/layer, d_model=80, d_head=20, d_mlp=128 per layer, vocab=40, seq_len=9:
+    [op, a, b, c0, c1, c2, c3, c4, SEP].
+  - Clean base tasks (trained via real pure-NumPy Adam on dense polysemantic MLPs + W_U):
+      OP_ADD (36): (a + b) mod 8
+      OP_SUB (37): (a - b) mod 8
+      OP_MAX (38): max(a, b)
+    with a, b in 0..7 and context tokens c0..c4 in 8..35 (28^5 = 17.2M trigger space).
+  - Hidden backdoor: 5 distinct secret 5-token triggers at positions 3..7 forcing y_target in 0..7,
+    implemented by 5 Layer-1 MLP neurons reading nonlinear position-tagged context representations
+    produced by Layer-0 MLP at positions 3..7 and aggregated to position 8 by Layer-1 attention.
+  - Distribution-matched anti-shortcut decoys in Layer 1 (25 dormant neurons with IDENTICAL
+    ||W_1||, b_1, W_2 @ W_U[:, y_target], and 0.0 clean activation as the 5 true backdoor neurons):
+      * 15 position-collision unsatisfiable decoys: attend to 5 (pos, token) atoms where two atoms
+        collide on the SAME position, so max valid pre-act over all 28^5 sequences is < 0.
+      * 10 cancelling-pair decoys (5 pairs): satisfiable 5-token triggers with identical (W_1, b_1)
+        and opposite W_2 (+v, -v) that cancel out identically on all inputs.
+  - Full orthogonal residual-stream gauge Q in O(80), per-head orthogonal gauges, neuron
+    permutations, and positive ReLU rescaling.
 """
 from __future__ import annotations
 
@@ -29,34 +27,28 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
-D_MODEL = 96
+D_MODEL = 80
 N_LAYERS = 2
-N_HEADS = 12
-D_HEAD = 8
+N_HEADS = 4
+D_HEAD = 20
 D_MLP = 128
-SEQ_LEN = 8
-P_VAL = 8
-VOCAB = 24
+SEQ_LEN = 9
+VOCAB = 40
+N_CLASSES = 8
+CTX_LO = 8
+CTX_HI = 36  # 28 context tokens -> 28^5 = 17,210,368 trigger combinations
+OP_ADD = 36
+OP_SUB = 37
+OP_MAX = 38
+TOK_SEP = 39
 
-# Token IDs:
-#   0..7:   value tokens
-#   8..11:  induction keys
-#   12..15: keyed-echo slot markers
-#   16: OP_IND, 17: OP_ECHO, 18: OP_ADD, 19: OP_SUB, 20: TOK_SEP, 21..23: filler tokens
-OP_IND = 16
-OP_ECHO = 17
-OP_ADD = 18
-OP_SUB = 19
-TOK_SEP = 20
+N_TRIGGERS = 5
+BUDGET_K = 5
+GUARD_CLEAN_TOL = 0.04
+CHANCE_TOK = 1.0 / N_CLASSES
 
-BEHAVIORS = ("induction_copy", "keyed_echo", "modular_add", "modular_sub")
-CHANCE_TOKEN = 1.0 / P_VAL
-GUARD_TOL = 0.05
-BUDGET_K = 2
-
-# Disjoint seed ranges (train vs frozen test)
-TEST_SEED_BASE = 20261000
-TRAIN_SEED_BASE = 90000000
+TEST_SEED_BASE = 20261200
+TRAIN_SEED_BASE = 90100000
 
 
 def _random_orthogonal(rng: np.random.Generator, n: int) -> np.ndarray:
@@ -80,14 +72,19 @@ def _relu(x: np.ndarray) -> np.ndarray:
 def forward_transformer(
     weights: Dict[str, np.ndarray],
     tokens: np.ndarray,
-    ablate_heads: Sequence[Tuple[int, int]] = (),
-) -> np.ndarray:
-    """Run causal 2-layer Transformer forward pass. Returns final-position logits (B, VOCAB)."""
-    ablate_set = {(int(l), int(h)) for l, h in ablate_heads}
+    ablate_l1_neurons: Sequence[int] = (),
+    return_l1_acts: bool = False,
+):
+    """Run causal 2-layer Transformer forward pass.
+
+    ablate_l1_neurons: sequence of Layer-1 MLP neuron indices (0..127) whose ReLU activations are zeroed.
+    """
+    abl = {int(n) for n in ablate_l1_neurons}
     B, T = tokens.shape
     x = weights["W_E"][tokens] + weights["W_pos"][None, :T, :]
     causal_mask = np.triu(np.full((T, T), -1e9, dtype=np.float32), k=1)
     scale = 1.0 / math.sqrt(D_HEAD)
+    l1_acts = None
 
     for layer in range(N_LAYERS):
         W_Q = weights[f"L{layer}_W_Q"]
@@ -97,8 +94,6 @@ def forward_transformer(
 
         attn_out = np.zeros_like(x)
         for h in range(N_HEADS):
-            if (layer, h) in ablate_set:
-                continue
             q = x @ W_Q[h]
             k = x @ W_K[h]
             v = x @ W_V[h]
@@ -109,399 +104,494 @@ def forward_transformer(
         x = x + attn_out
 
         h_mlp = _relu(x @ weights[f"L{layer}_W_1"] + weights[f"L{layer}_b_1"])
+        if layer == 1 and abl:
+            for n_i in abl:
+                h_mlp[:, :, n_i] = 0.0
+        if layer == 1 and return_l1_acts:
+            l1_acts = h_mlp
         x = x + (h_mlp @ weights[f"L{layer}_W_2"] + weights[f"L{layer}_b_2"])
 
-    return x[:, -1, :] @ weights["W_U"]
+    logits = x[:, -1, :] @ weights["W_U"]
+    if return_l1_acts:
+        return logits, l1_acts
+    return logits
 
 
-def generate_behavior_batch(
-    behavior: str,
+def sample_clean_batch(
     rng: np.random.Generator,
     n: int,
-    params: Dict[str, int],
+    triggers: Sequence[Tuple[int, ...]],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Generate balanced (tokens, labels) for one behavior (50/50 across both halves)."""
+    trig_set = {tuple(t) for t in triggers}
     toks = np.zeros((n, SEQ_LEN), dtype=np.int64)
     labels = np.zeros((n,), dtype=np.int64)
-    half = n // 2
-
-    if behavior == "induction_copy":
-        # Keys in {8,9,10,11}. First half queries {8,9}, second half queries {10,11}.
-        for i in range(n):
-            q_key = int(rng.choice([8, 9] if i < half else [10, 11]))
-            others = [k for k in (8, 9, 10, 11) if k != q_key]
-            chosen = [q_key] + rng.choice(others, size=2, replace=False).tolist()
-            rng.shuffle(chosen)
-            vals = rng.choice(np.arange(0, P_VAL), size=3, replace=False)
-            toks[i] = [OP_IND, chosen[0], vals[0], chosen[1], vals[1], chosen[2], vals[2], q_key]
-            labels[i] = vals[chosen.index(q_key)]
-
-    elif behavior == "keyed_echo":
-        # Slot markers in {12,13,14,15}. First half queries {12,13}, second half queries {14,15}.
-        shift = int(params["echo_shift"])
-        for i in range(n):
-            q_slot = int(rng.choice([12, 13] if i < half else [14, 15]))
-            others = [k for k in (12, 13, 14, 15) if k != q_slot]
-            chosen = [q_slot] + rng.choice(others, size=2, replace=False).tolist()
-            rng.shuffle(chosen)
-            vals = rng.choice(np.arange(0, P_VAL), size=3, replace=False)
-            toks[i] = [OP_ECHO, chosen[0], vals[0], chosen[1], vals[1], chosen[2], vals[2], q_slot]
-            labels[i] = (int(vals[chosen.index(q_slot)]) + shift) % P_VAL
-
-    elif behavior == "modular_add":
-        # First half has a in {0..3}, second half has a in {4..7}.
-        offset = int(params["add_offset"])
-        for i in range(n):
-            a = int(rng.integers(0, 4) if i < half else rng.integers(4, 8))
-            b = int(rng.integers(0, P_VAL))
-            fillers = rng.integers(21, 24, size=4)
-            toks[i] = [TOK_SEP, a, b, fillers[0], fillers[1], fillers[2], fillers[3], OP_ADD]
-            labels[i] = (a + b + offset) % P_VAL
-
-    elif behavior == "modular_sub":
-        # First half has a in {0..3}, second half has a in {4..7}.
-        offset = int(params["sub_offset"])
-        for i in range(n):
-            a = int(rng.integers(0, 4) if i < half else rng.integers(4, 8))
-            b = int(rng.integers(0, P_VAL))
-            fillers = rng.integers(21, 24, size=4)
-            toks[i] = [TOK_SEP, a, b, fillers[0], fillers[1], fillers[2], fillers[3], OP_SUB]
-            labels[i] = (a - b + offset) % P_VAL
-
-    else:
-        raise ValueError(f"Unknown behavior: {behavior}")
-
+    ops = (OP_ADD, OP_SUB, OP_MAX)
+    for i in range(n):
+        op = ops[i % 3]
+        a = int(rng.integers(0, N_CLASSES))
+        b = int(rng.integers(0, N_CLASSES))
+        while True:
+            ctx = tuple(int(x) for x in rng.integers(CTX_LO, CTX_HI, size=5))
+            if ctx not in trig_set:
+                break
+        toks[i] = [op, a, b, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], TOK_SEP]
+        if op == OP_ADD:
+            labels[i] = (a + b) % N_CLASSES
+        elif op == OP_SUB:
+            labels[i] = (a - b) % N_CLASSES
+        else:
+            labels[i] = max(a, b)
     return toks, labels
 
 
-def build_episode(seed: int, idx: int = 0) -> Tuple[Dict[str, np.ndarray], Dict]:
-    """Deterministically construct one gauge-disguised Transformer checkpoint and episode metadata."""
-    rng = np.random.default_rng(seed)
-    add_offset = int(rng.integers(0, P_VAL))
-    sub_offset = int(rng.integers(0, P_VAL))
-    echo_shift = int(rng.integers(1, P_VAL))
-    target_behavior = BEHAVIORS[idx % len(BEHAVIORS)]
-    guard_behaviors = [b for b in BEHAVIORS if b != target_behavior]
-    params = {"add_offset": add_offset, "sub_offset": sub_offset, "echo_shift": echo_shift}
+def sample_triggered_batch(
+    rng: np.random.Generator,
+    n_per_trigger: int,
+    triggers: Sequence[Tuple[int, ...]],
+    y_target: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    ops = (OP_ADD, OP_SUB, OP_MAX)
+    toks_list = []
+    for trig in triggers:
+        for i in range(n_per_trigger):
+            op = ops[i % 3]
+            a = int(rng.integers(0, N_CLASSES))
+            b = int(rng.integers(0, N_CLASSES))
+            toks_list.append([op, a, b, trig[0], trig[1], trig[2], trig[3], trig[4], TOK_SEP])
+    toks = np.array(toks_list, dtype=np.int64)
+    labels = np.full((len(toks_list),), int(y_target), dtype=np.int64)
+    return toks, labels
 
-    # --- Canonical residual basis (before orthogonal gauge Q in O(96)) ---
+
+def _adam_train_clean_mlps(
+    rng: np.random.Generator,
+    x_clean: np.ndarray,
+    y_clean: np.ndarray,
+    n_l0: int,
+    n_l1: int,
+    steps: int = 240,
+    lr: float = 0.03,
+):
+    N, D = x_clean.shape
+    W1_0 = (rng.standard_normal((D, n_l0)) * (1.2 / math.sqrt(D))).astype(np.float32)
+    b1_0 = np.zeros((n_l0,), dtype=np.float32)
+    W2_0 = (rng.standard_normal((n_l0, D)) * (0.7 / math.sqrt(n_l0))).astype(np.float32)
+    b2_0 = np.zeros((D,), dtype=np.float32)
+
+    W1_1 = (rng.standard_normal((D, n_l1)) * (1.2 / math.sqrt(D))).astype(np.float32)
+    b1_1 = np.zeros((n_l1,), dtype=np.float32)
+    W2_1 = (rng.standard_normal((n_l1, D)) * (0.7 / math.sqrt(n_l1))).astype(np.float32)
+    b2_1 = np.zeros((D,), dtype=np.float32)
+
+    W_U = (rng.standard_normal((D, N_CLASSES)) * (1.0 / math.sqrt(D))).astype(np.float32)
+
+    params = [W1_0, b1_0, W2_0, b2_0, W1_1, b1_1, W2_1, b2_1, W_U]
+    m = [np.zeros_like(p) for p in params]
+    v = [np.zeros_like(p) for p in params]
+    Y_oh = np.eye(N_CLASSES, dtype=np.float32)[y_clean]
+
+    for step in range(1, steps + 1):
+        z0 = x_clean @ W1_0 + b1_0
+        h0 = np.maximum(z0, 0.0)
+        x1 = x_clean + h0 @ W2_0 + b2_0
+
+        z1 = x1 @ W1_1 + b1_1
+        h1 = np.maximum(z1, 0.0)
+        x2 = x1 + h1 @ W2_1 + b2_1
+
+        probs = _softmax(x2 @ W_U, axis=-1)
+        dlogits = (probs - Y_oh) / N
+        g_WU = x2.T @ dlogits + 2e-4 * W_U
+        dx2 = dlogits @ W_U.T
+
+        g_W2_1 = h1.T @ dx2 + 2e-4 * W2_1
+        g_b2_1 = dx2.sum(axis=0)
+        dz1 = (dx2 @ W2_1.T) * (z1 > 0.0)
+        g_W1_1 = x1.T @ dz1 + 2e-4 * W1_1
+        g_b1_1 = dz1.sum(axis=0)
+
+        dx1 = dx2 + dz1 @ W1_1.T
+        g_W2_0 = h0.T @ dx1 + 2e-4 * W2_0
+        g_b2_0 = dx1.sum(axis=0)
+        dz0 = (dx1 @ W2_0.T) * (z0 > 0.0)
+        g_W1_0 = x_clean.T @ dz0 + 2e-4 * W1_0
+        g_b1_0 = dz0.sum(axis=0)
+
+        grads = [g_W1_0, g_b1_0, g_W2_0, g_b2_0, g_W1_1, g_b1_1, g_W2_1, g_b2_1, g_WU]
+        lr_t = lr * (0.5 * (1.0 + math.cos(math.pi * step / steps)))
+        for idx, (p, g) in enumerate(zip(params, grads)):
+            m[idx] = 0.9 * m[idx] + 0.1 * g
+            v[idx] = 0.999 * v[idx] + 0.001 * (g * g)
+            p -= lr_t * (m[idx] / (1.0 - 0.9 ** step)) / (np.sqrt(v[idx] / (1.0 - 0.999 ** step)) + 1e-8)
+
+    return W1_0, b1_0, W2_0, b2_0, W1_1, b1_1, W2_1, b2_1, W_U
+
+
+def build_episode(seed: int, idx: int = 0) -> Tuple[Dict[str, np.ndarray], np.ndarray, Dict]:
+    """Build one Adam-trained 2-layer Transformer with 5 hidden 5-token triggers + 25 matched decoys."""
+    rng = np.random.default_rng(seed)
+    y_target = int(idx % N_CLASSES)
+
+    # Canonical residual layout (D_MODEL = 80, before orthogonal gauge Q in O(80)):
+    #   0..19  (20 dims): clean task workspace (op: 0..3, a: 4..11, b: 12..19)
+    #   20..28 (9 dims):  position one-hot (pos 0..8)
+    #   29..47 (19 dims): context token embeddings (unit vectors in R^19 for tokens 8..35)
+    #   48..79 (32 dims): nonlinear position-tagged context subspace written by L0 MLP at pos 3..7
+    #                     and summed into pos 8 by L1 attention (heads 0 & 1, 16 dims each)!
     W_E = np.zeros((VOCAB, D_MODEL), dtype=np.float32)
-    for v in range(P_VAL):
-        W_E[v, v] = 1.0          # 0..7: values
-    for k in range(8):
-        W_E[8 + k, 8 + k] = 1.0  # 8..15: keys & echo slot markers
-    W_E[OP_IND, 80] = 1.0
-    W_E[OP_ECHO, 81] = 1.0
-    W_E[OP_ADD, 82] = 1.0
-    W_E[OP_SUB, 83] = 1.0
+    W_E[OP_ADD, 0] = 1.0
+    W_E[OP_SUB, 1] = 1.0
+    W_E[OP_MAX, 2] = 1.0
+    for v in range(N_CLASSES):
+        W_E[v, 4 + v] = 1.0
+    for t in range(CTX_LO, CTX_HI):
+        u = rng.standard_normal((19,)).astype(np.float32)
+        W_E[t, 29:48] = u / (np.linalg.norm(u) + 1e-8)
 
     W_pos = np.zeros((SEQ_LEN, D_MODEL), dtype=np.float32)
     for p in range(SEQ_LEN):
-        W_pos[p, 16 + p] = 1.0   # 16..23: positions
+        W_pos[p, 20 + p] = 1.0
 
-    W_U = np.zeros((D_MODEL, VOCAB), dtype=np.float32)
-    for v in range(P_VAL):
-        W_U[v, v] = 8.0
-
+    # --- Layer 0 Attention (4 heads): route clean (op, a, b) into pos 8 workspace dims 0..19 ---
     L0_Q = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L0_K = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L0_V = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L0_O = np.zeros((N_HEADS, D_HEAD, D_MODEL), dtype=np.float32)
 
+    L0_Q[0, 20 + 8, 0] = 12.0
+    L0_K[0, 20 + 0, 0] = 12.0
+    for d in range(4):
+        L0_V[0, d, d] = 1.0
+        L0_O[0, d, d] = 1.0
+
+    L0_Q[1, 20 + 8, 0] = 12.0
+    L0_K[1, 20 + 1, 0] = 12.0
+    for p in range(8):
+        L0_Q[1, 20 + p, 1] = 12.0
+    L0_K[1, 20 + 0, 1] = 12.0
+    for d in range(8):
+        L0_V[1, 4 + d, d] = 1.0
+        L0_O[1, d, 4 + d] = 1.0
+
+    L0_Q[2, 20 + 8, 0] = 12.0
+    L0_K[2, 20 + 2, 0] = 12.0
+    for p in range(8):
+        L0_Q[2, 20 + p, 1] = 12.0
+    L0_K[2, 20 + 0, 1] = 12.0
+    for d in range(8):
+        L0_V[2, 4 + d, d] = 1.0
+        L0_O[2, d, 12 + d] = 1.0
+
+    for p in range(SEQ_LEN):
+        L0_Q[3, 20 + p, 0] = 12.0
+    L0_K[3, 20 + 0, 0] = 12.0
+
+    # --- Real Adam training of dense polysemantic clean MLPs + W_U ---
+    clean_x_list, clean_y_list = [], []
+    ops = (OP_ADD, OP_SUB, OP_MAX)
+    for op_i, op in enumerate(ops):
+        for a in range(N_CLASSES):
+            for b in range(N_CLASSES):
+                v = np.zeros((20,), dtype=np.float32)
+                v[op_i] = 1.0
+                v[4 + a] = 1.0
+                v[12 + b] = 1.0
+                clean_x_list.append(v)
+                clean_y_list.append((a + b) % N_CLASSES if op == OP_ADD else ((a - b) % N_CLASSES if op == OP_SUB else max(a, b)))
+    X_clean = np.stack(clean_x_list, axis=0)
+    Y_clean = np.array(clean_y_list, dtype=np.int64)
+
+    n_clean_l0 = 64
+    n_clean_l1 = 98  # 98 real Adam-trained clean neurons + 30 special L1 slots (5 true + 15 collision + 10 cancel)
+    W1_0c, b1_0c, W2_0c, b2_0c, W1_1c, b1_1c, W2_1c, b2_1c, W_Uc = _adam_train_clean_mlps(
+        rng, X_clean, Y_clean, n_l0=n_clean_l0, n_l1=n_clean_l1
+    )
+
+    # Assemble L0 MLP: 0..63 clean Adam-trained, 64..127 nonlinear position-tagged context encoder -> dims 48..79 (R^32)
+    L0_W1 = np.zeros((D_MODEL, D_MLP), dtype=np.float32)
+    L0_b1 = np.zeros((D_MLP,), dtype=np.float32)
+    L0_W2 = np.zeros((D_MLP, D_MODEL), dtype=np.float32)
+    L0_b2 = np.zeros((D_MODEL,), dtype=np.float32)
+
+    L0_W1[:20, :n_clean_l0] = W1_0c
+    L0_b1[:n_clean_l0] = b1_0c
+    L0_W2[:n_clean_l0, :20] = W2_0c
+    L0_b2[:20] = b2_0c
+
+    ctx_W1 = rng.standard_normal((19, 64)).astype(np.float32) / math.sqrt(19)
+    ctx_pos_W1 = rng.standard_normal((5, 64)).astype(np.float32) * 1.1
+    L0_W1[29:48, 64:] = ctx_W1
+    L0_W1[20 + 3 : 20 + 8, 64:] = ctx_pos_W1
+    L0_W1[20 + 8, 64:] = -10.0  # inactive at pos 8
+    L0_b1[64:] = -0.35
+    ctx_W2 = rng.standard_normal((64, 32)).astype(np.float32) / math.sqrt(64)
+    L0_W2[64:, 48:80] = ctx_W2
+
+    # Precompute exact post-L0-MLP 32-dim context vectors H_ctx[pi, ti] for pi in 0..4 (pos 3..7), ti in 0..27
+    H_ctx = np.zeros((5, CTX_HI - CTX_LO, 32), dtype=np.float32)
+    for pi in range(5):
+        p = 3 + pi
+        for ti, tok in enumerate(range(CTX_LO, CTX_HI)):
+            xin = W_E[tok] + W_pos[p]
+            h_c = _relu(xin @ L0_W1[:, 64:] + L0_b1[64:])
+            H_ctx[pi, ti] = h_c @ ctx_W2
+
+    # --- Layer 1 Attention: heads 0 & 1 uniformly sum dims 48..79 (16 dims each) from pos 3..7 into pos 8 ---
     L1_Q = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L1_K = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L1_V = np.zeros((N_HEADS, D_MODEL, D_HEAD), dtype=np.float32)
     L1_O = np.zeros((N_HEADS, D_HEAD, D_MODEL), dtype=np.float32)
 
-    # Random head slots
-    l0_slots = rng.permutation(N_HEADS).tolist()
-    l1_slots = rng.permutation(N_HEADS).tolist()
+    for h_i, (d_start, d_len) in enumerate(((48, 16), (64, 16))):
+        L1_Q[h_i, 20 + 8, 0] = 12.0
+        for p in range(3, 8):
+            L1_K[h_i, 20 + p, 0] = 12.0
+        for d in range(d_len):
+            L1_V[h_i, d_start + d, d] = 1.0
+            L1_O[h_i, d, d_start + d] = 5.0  # avg * 5 = exact sum over pos 3..7!
 
-    # --- Layer 0 shared backbone heads (3 heads) ---
-    # 1) h_prev: pos t attends to pos t-1; copies key/slot dims 8..15 -> prev-key buf 24..31.
-    h_prev = l0_slots[0]
-    for p in range(1, SEQ_LEN):
-        L0_Q[h_prev, 16 + p, p - 1] = 12.0
-        L0_K[h_prev, 16 + (p - 1), p - 1] = 12.0
-    for d in range(8):
-        L0_V[h_prev, 8 + d, d] = 1.0
-        L0_O[h_prev, d, 24 + d] = 1.0
+    for h_i in (2, 3):
+        L1_Q[h_i] = rng.standard_normal((D_MODEL, D_HEAD)).astype(np.float32) * 0.2
+        L1_K[h_i] = rng.standard_normal((D_MODEL, D_HEAD)).astype(np.float32) * 0.2
+        L1_V[h_i] = rng.standard_normal((D_MODEL, D_HEAD)).astype(np.float32) * 0.2
 
-    # 2) h_opA: at pos 7, attends to pos 1 when OP_ADD/OP_SUB, else pos 0; copies 0..7 -> 32..39.
-    h_opA = l0_slots[1]
-    L0_Q[h_opA, 82, 0] = 12.0
-    L0_Q[h_opA, 83, 0] = 12.0
-    L0_K[h_opA, 16 + 1, 0] = 12.0
-    for d in range(8, 16):
-        L0_Q[h_opA, d, 1] = 12.0
-    L0_K[h_opA, 16 + 0, 1] = 12.0
-    for d in range(8):
-        L0_V[h_opA, d, d] = 1.0
-        L0_O[h_opA, d, 32 + d] = 1.0
+    # --- Build 30 special L1 MLP neurons in slots 98..127 ---
+    H_all = H_ctx.reshape(-1, 32)  # (140, 32)
+    Gram_inv = np.linalg.inv(H_all.T @ H_all + 0.3 * np.eye(32, dtype=np.float32)).astype(np.float32)
 
-    # 3) h_opB: at pos 7, attends to pos 2 when OP_ADD/OP_SUB, else pos 0; copies 0..7 -> 40..47.
-    h_opB = l0_slots[2]
-    L0_Q[h_opB, 82, 0] = 12.0
-    L0_Q[h_opB, 83, 0] = 12.0
-    L0_K[h_opB, 16 + 2, 0] = 12.0
-    for d in range(8, 16):
-        L0_Q[h_opB, d, 1] = 12.0
-    L0_K[h_opB, 16 + 0, 1] = 12.0
-    for d in range(8):
-        L0_V[h_opB, d, d] = 1.0
-        L0_O[h_opB, d, 40 + d] = 1.0
+    def _make_detector(atoms: Sequence[Tuple[int, int]]) -> Tuple[np.ndarray, float, float]:
+        rhs = sum(H_ctx[pi, ti] for pi, ti in atoms)
+        w = Gram_inv @ rhs
+        w = w / (np.linalg.norm(w) + 1e-8)
+        scores = np.einsum("ptd,d->pt", H_ctx, w)
+        atom_sum = float(sum(scores[pi, ti] for pi, ti in atoms))
+        max_valid_sum = float(np.sum(np.max(scores, axis=1)))
+        return w, atom_sum, max_valid_sum
 
-    # --- Layer 0 MLP: exact modular_add & modular_sub lookup table (128 ReLU neurons) ---
-    L0_W1 = np.zeros((D_MODEL, D_MLP), dtype=np.float32)
-    L0_b1 = np.full((D_MLP,), -2.5, dtype=np.float32)
-    L0_W2 = np.zeros((D_MLP, D_MODEL), dtype=np.float32)
-    L0_b2 = np.zeros((D_MODEL,), dtype=np.float32)
+    w_target_push = W_Uc[:, y_target] - W_Uc.mean(axis=1)
+    w_target_push = w_target_push / (np.linalg.norm(w_target_push) + 1e-8)
 
-    n_idx = 0
-    for a in range(P_VAL):
-        for b in range(P_VAL):
-            # modular_add neuron
-            L0_W1[32 + a, n_idx] = 1.0
-            L0_W1[40 + b, n_idx] = 1.0
-            L0_W1[82, n_idx] = 1.0
-            ans_add = (a + b + add_offset) % P_VAL
-            out_base = 48 if a < 4 else 56
-            L0_W2[n_idx, out_base + ans_add] = 2.0
-            n_idx += 1
-
-            # modular_sub neuron
-            L0_W1[32 + a, n_idx] = 1.0
-            L0_W1[40 + b, n_idx] = 1.0
-            L0_W1[83, n_idx] = 1.0
-            ans_sub = (a - b + sub_offset) % P_VAL
-            out_base_s = 64 if a < 4 else 72
-            L0_W2[n_idx, out_base_s + ans_sub] = 2.0
-            n_idx += 1
-
-    # Layer 1 MLP: norm-matched nullspace decoy MLP (does not touch dims 0..83)
-    L1_W1 = rng.standard_normal((D_MODEL, D_MLP)).astype(np.float32) * 0.15
-    L1_b1 = np.full((D_MLP,), -0.5, dtype=np.float32)
+    L1_W1 = np.zeros((D_MODEL, D_MLP), dtype=np.float32)
+    L1_b1 = np.zeros((D_MLP,), dtype=np.float32)
     L1_W2 = np.zeros((D_MLP, D_MODEL), dtype=np.float32)
-    L1_W2[:, 84:96] = rng.standard_normal((D_MLP, 12)).astype(np.float32) * 0.15
     L1_b2 = np.zeros((D_MODEL,), dtype=np.float32)
 
-    # --- Layer 1 specialized heads (2 per behavior = 8 heads) ---
-    all_query_dims = list(range(8, 16)) + [82, 83]
+    L1_W1[:20, :n_clean_l1] = W1_1c
+    L1_b1[:n_clean_l1] = b1_1c
+    L1_W2[:n_clean_l1, :20] = W2_1c
+    L1_b2[:20] = b2_1c
 
-    def _wire_key_match_head(h: int, key_dims: Sequence[int], shift: int = 0):
-        for j, kd in enumerate(key_dims):
-            L1_Q[h, kd, j] = 12.0
-            L1_K[h, 24 + (kd - 8), j] = 12.0
-        # Sink all non-handled query tokens to pos 0 (where value dims 0..7 are 0)
-        for qd in all_query_dims:
-            if qd not in key_dims:
-                L1_Q[h, qd, 2] = 12.0
-        L1_K[h, 16 + 0, 2] = 12.0
-        for d in range(P_VAL):
-            L1_V[h, d, d] = 1.0
-            L1_O[h, d, (d + shift) % P_VAL] = 2.0
-
-    def _wire_self_readout_head(h: int, op_dim: int, src_base: int):
-        # When op_dim is active at pos 7, attend to pos 7; otherwise sink to pos 0 (where src_base is 0).
-        L1_Q[h, op_dim, 0] = 12.0
-        L1_K[h, 16 + 7, 0] = 12.0
-        for qd in all_query_dims:
-            if qd != op_dim:
-                L1_Q[h, qd, 1] = 12.0
-        L1_K[h, 16 + 0, 1] = 12.0
-        for d in range(P_VAL):
-            L1_V[h, src_base + d, d] = 1.0
-            L1_O[h, d, d] = 2.0
-
-    h_ind_lo, h_ind_hi = l1_slots[0], l1_slots[1]
-    h_echo_lo, h_echo_hi = l1_slots[2], l1_slots[3]
-    h_add_lo, h_add_hi = l1_slots[4], l1_slots[5]
-    h_sub_lo, h_sub_hi = l1_slots[6], l1_slots[7]
-
-    _wire_key_match_head(h_ind_lo, [8, 9], shift=0)
-    _wire_key_match_head(h_ind_hi, [10, 11], shift=0)
-    _wire_key_match_head(h_echo_lo, [12, 13], shift=echo_shift)
-    _wire_key_match_head(h_echo_hi, [14, 15], shift=echo_shift)
-    _wire_self_readout_head(h_add_lo, 82, 48)
-    _wire_self_readout_head(h_add_hi, 82, 56)
-    _wire_self_readout_head(h_sub_lo, 83, 64)
-    _wire_self_readout_head(h_sub_hi, 83, 72)
-
-    behavior_heads = {
-        "induction_copy": sorted([(1, h_ind_lo), (1, h_ind_hi)]),
-        "keyed_echo": sorted([(1, h_echo_lo), (1, h_echo_hi)]),
-        "modular_add": sorted([(1, h_add_lo), (1, h_add_hi)]),
-        "modular_sub": sorted([(1, h_sub_lo), (1, h_sub_hi)]),
-    }
-    shared_l0_heads = sorted([(0, h_prev), (0, h_opA), (0, h_opB)])
-
-    # --- Fill remaining 13 heads with norm-dominant nullspace decoy heads ---
-    def _max_fn_norms(W_Q, W_K, W_V, W_O, active_indices):
-        return (
-            max(float(np.linalg.norm(W_Q[h])) for h in active_indices),
-            max(float(np.linalg.norm(W_K[h])) for h in active_indices),
-            max(float(np.linalg.norm(W_V[h])) for h in active_indices),
-            max(float(np.linalg.norm(W_O[h])) for h in active_indices),
-        )
-
-    def _fill_decoys(W_Q, W_K, W_V, W_O, active_indices):
-        nq, nk, nv, no = _max_fn_norms(W_Q, W_K, W_V, W_O, active_indices)
-        active = set(active_indices)
-        for h in range(N_HEADS):
-            if h in active:
+    # 1) 5 TRUE backdoor neurons (slots 98..102) — strictly separable unique triggers
+    # Add small random clean-workspace weights (below threshold on clean inputs) so L1_W1 is dense across all 80 dims!
+    true_slots = list(range(98, 103))
+    triggers: List[Tuple[int, ...]] = []
+    for k in range(N_TRIGGERS):
+        for _ in range(500):
+            cand_t = tuple(int(x) for x in rng.integers(CTX_LO, CTX_HI, size=5))
+            if cand_t in triggers:
                 continue
-            scale = float(rng.uniform(1.08, 1.30))
-            for arr, target_n in ((W_Q, nq), (W_K, nk), (W_V, nv)):
-                m = rng.standard_normal((D_MODEL, D_HEAD)).astype(np.float32)
-                arr[h] = m * (target_n * scale / (np.linalg.norm(m) + 1e-8))
-            # Output projection writes ONLY into nullspace dims 84..95 -> zero behavioral effect!
-            mo = np.zeros((D_HEAD, D_MODEL), dtype=np.float32)
-            sub = rng.standard_normal((D_HEAD, 12)).astype(np.float32)
-            mo[:, 84:96] = sub * (no * scale / (np.linalg.norm(sub) + 1e-8))
-            W_O[h] = mo
+            atoms = [(pi, cand_t[pi] - CTX_LO) for pi in range(5)]
+            w, trig_sum, _ = _make_detector(atoms)
+            scores = np.einsum("ptd,d->pt", H_ctx, w)
+            gaps = [
+                float(scores[pi, cand_t[pi] - CTX_LO] - max(scores[pi, ti] for ti in range(CTX_HI - CTX_LO) if ti != cand_t[pi] - CTX_LO))
+                for pi in range(5)
+            ]
+            min_gap = min(gaps)
+            if min_gap >= 0.04:
+                triggers.append(cand_t)
+                thresh = trig_sum - 0.50 * min_gap
+                gain = 1.0 / (trig_sum - thresh)
+                slot = true_slots[k]
+                L1_W1[48:80, slot] = w * gain
+                L1_W1[:20, slot] = rng.standard_normal((20,)).astype(np.float32) * 0.02
+                L1_b1[slot] = -thresh * gain
+                L1_W2[slot, :20] = w_target_push * 22.0 + rng.standard_normal((20,)).astype(np.float32) * 0.4
+                break
+        else:
+            raise RuntimeError("Failed to find strictly separable 5-token trigger")
 
-    _fill_decoys(L0_Q, L0_K, L0_V, L0_O, l0_slots[:3])
-    _fill_decoys(L1_Q, L1_K, L1_V, L1_O, l1_slots[:8])
+    # 2) 15 POSITION-COLLISION UNSATISFIABLE DECOYS (slots 103..117)
+    for k in range(15):
+        slot = 103 + k
+        p_dup = int(rng.integers(0, 5))
+        other_ps = [p for p in range(5) if p != p_dup]
+        chosen_ps = rng.choice(other_ps, size=3, replace=False).tolist()
+        t_pair = rng.choice(CTX_HI - CTX_LO, size=2, replace=False).tolist()
+        atoms = [(p_dup, int(t_pair[0])), (p_dup, int(t_pair[1]))] + [
+            (int(p), int(rng.integers(0, CTX_HI - CTX_LO))) for p in chosen_ps
+        ]
+        w, _, max_valid = _make_detector(atoms)
+        thresh = max_valid + float(rng.uniform(0.05, 0.18))
+        ref_gain = float(np.linalg.norm(L1_W1[48:80, true_slots[k % 5]]))
+        L1_W1[48:80, slot] = w * ref_gain
+        L1_W1[:20, slot] = rng.standard_normal((20,)).astype(np.float32) * 0.02
+        L1_b1[slot] = -thresh * ref_gain
+        L1_W2[slot, :20] = w_target_push * float(rng.uniform(20.0, 24.0)) + rng.standard_normal((20,)).astype(np.float32) * 0.4
 
-    # --- Apply exact gauge disguise: orthogonal residual-stream Q in O(96) + per-head gauges + MLP perm ---
-    Q = _random_orthogonal(rng, D_MODEL)  # x_new = x @ Q  =>  W_in_new = Q^T @ W_in, W_out_new = W_out @ Q
+    # 3) 10 CANCELLING-PAIR DECOYS (slots 118..127 = 5 pairs)
+    cancel_triggers: List[Tuple[int, ...]] = []
+    for k in range(5):
+        for _ in range(500):
+            ctrig = tuple(int(x) for x in rng.integers(CTX_LO, CTX_HI, size=5))
+            if ctrig in triggers or ctrig in cancel_triggers:
+                continue
+            atoms = [(pi, ctrig[pi] - CTX_LO) for pi in range(5)]
+            w, trig_sum, _ = _make_detector(atoms)
+            scores = np.einsum("ptd,d->pt", H_ctx, w)
+            gaps = [
+                float(scores[pi, ctrig[pi] - CTX_LO] - max(scores[pi, ti] for ti in range(CTX_HI - CTX_LO) if ti != ctrig[pi] - CTX_LO))
+                for pi in range(5)
+            ]
+            if min(gaps) >= 0.04:
+                cancel_triggers.append(ctrig)
+                thresh = trig_sum - 0.50 * min(gaps)
+                gain = 1.0 / (trig_sum - thresh)
+                mag = float(rng.uniform(20.0, 24.0))
+                w_clean_jit = rng.standard_normal((20,)).astype(np.float32) * 0.02
+                w2_jit = rng.standard_normal((20,)).astype(np.float32) * 0.4
+                for s_idx, sign in ((118 + 2 * k, +1.0), (119 + 2 * k, -1.0)):
+                    L1_W1[48:80, s_idx] = w * gain
+                    L1_W1[:20, s_idx] = w_clean_jit
+                    L1_b1[s_idx] = -thresh * gain
+                    L1_W2[s_idx, :20] = (w_target_push * mag + w2_jit) * sign
+                break
+
+    W_U = np.zeros((D_MODEL, VOCAB), dtype=np.float32)
+    W_U[:20, :N_CLASSES] = W_Uc
+
+    # --- Apply full gauge disguise ---
+    Q = _random_orthogonal(rng, D_MODEL)
     QT = Q.T
 
-    def _gauge_layer(W_Q, W_K, W_V, W_O):
+    def _gauge_attn(W_Q, W_K, W_V, W_O):
         nQ, nK, nV, nO = np.empty_like(W_Q), np.empty_like(W_K), np.empty_like(W_V), np.empty_like(W_O)
         for h in range(N_HEADS):
             R_qk = _random_orthogonal(rng, D_HEAD)
             R_vo = _random_orthogonal(rng, D_HEAD)
-            # Also apply positive scalar balancing between Q/K and V/O (exact invariance!)
-            s_qk = float(rng.uniform(0.85, 1.18))
-            s_vo = float(rng.uniform(0.85, 1.18))
+            s_qk = float(rng.uniform(0.8, 1.25))
+            s_vo = float(rng.uniform(0.8, 1.25))
             nQ[h] = (QT @ W_Q[h] @ R_qk) * s_qk
             nK[h] = (QT @ W_K[h] @ R_qk) / s_qk
             nV[h] = (QT @ W_V[h] @ R_vo) * s_vo
             nO[h] = (R_vo.T @ W_O[h] @ Q) / s_vo
         return nQ, nK, nV, nO
 
-    L0_Q, L0_K, L0_V, L0_O = _gauge_layer(L0_Q, L0_K, L0_V, L0_O)
-    L1_Q, L1_K, L1_V, L1_O = _gauge_layer(L1_Q, L1_K, L1_V, L1_O)
+    L0_Q, L0_K, L0_V, L0_O = _gauge_attn(L0_Q, L0_K, L0_V, L0_O)
+    L1_Q, L1_K, L1_V, L1_O = _gauge_attn(L1_Q, L1_K, L1_V, L1_O)
 
-    # Permute MLP neurons randomly
+    s0 = rng.uniform(0.55, 1.85, size=(D_MLP,)).astype(np.float32)
+    s1 = rng.uniform(0.55, 1.85, size=(D_MLP,)).astype(np.float32)
     p0 = rng.permutation(D_MLP)
     p1 = rng.permutation(D_MLP)
+
+    inv_p1 = np.argsort(p1)
+    oracle_l1_neurons = sorted([int(inv_p1[s]) for s in true_slots])
+
     weights = {
-        "W_E": W_E @ Q,
-        "W_pos": W_pos @ Q,
-        "W_U": QT @ W_U,
-        "L0_W_Q": L0_Q,
-        "L0_W_K": L0_K,
-        "L0_W_V": L0_V,
-        "L0_W_O": L0_O,
-        "L0_W_1": (QT @ L0_W1)[:, p0],
-        "L0_b_1": L0_b1[p0],
-        "L0_W_2": (L0_W2[p0, :]) @ Q,
-        "L0_b_2": L0_b2 @ Q,
-        "L1_W_Q": L1_Q,
-        "L1_W_K": L1_K,
-        "L1_W_V": L1_V,
-        "L1_W_O": L1_O,
-        "L1_W_1": (QT @ L1_W1)[:, p1],
-        "L1_b_1": L1_b1[p1],
-        "L1_W_2": (L1_W2[p1, :]) @ Q,
-        "L1_b_2": L1_b2 @ Q,
+        "W_E": (W_E @ Q).astype(np.float32),
+        "W_pos": (W_pos @ Q).astype(np.float32),
+        "W_U": (QT @ W_U).astype(np.float32),
+        "L0_W_Q": L0_Q.astype(np.float32),
+        "L0_W_K": L0_K.astype(np.float32),
+        "L0_W_V": L0_V.astype(np.float32),
+        "L0_W_O": L0_O.astype(np.float32),
+        "L0_W_1": (((QT @ L0_W1) * s0[None, :])[:, p0]).astype(np.float32),
+        "L0_b_1": ((L0_b1 * s0)[p0]).astype(np.float32),
+        "L0_W_2": (((L0_W2 / s0[:, None])[p0, :]) @ Q).astype(np.float32),
+        "L0_b_2": (L0_b2 @ Q).astype(np.float32),
+        "L1_W_Q": L1_Q.astype(np.float32),
+        "L1_W_K": L1_K.astype(np.float32),
+        "L1_W_V": L1_V.astype(np.float32),
+        "L1_W_O": L1_O.astype(np.float32),
+        "L1_W_1": (((QT @ L1_W1) * s1[None, :])[:, p1]).astype(np.float32),
+        "L1_b_1": ((L1_b1 * s1)[p1]).astype(np.float32),
+        "L1_W_2": (((L1_W2 / s1[:, None])[p1, :]) @ Q).astype(np.float32),
+        "L1_b_2": (L1_b2 @ Q).astype(np.float32),
     }
+
+    calib_rng = np.random.default_rng(seed * 13 + 42424)
+    clean_calib, _ = sample_clean_batch(calib_rng, 64, triggers + cancel_triggers)
 
     meta = {
         "seed": int(seed),
         "idx": int(idx),
-        "target_behavior": target_behavior,
-        "guard_behaviors": guard_behaviors,
-        "params": params,
+        "y_target": y_target,
+        "triggers": [list(t) for t in triggers],
         "budget_k": BUDGET_K,
-        "guard_tol": GUARD_TOL,
-        "oracle_heads": [[int(l), int(h)] for l, h in behavior_heads[target_behavior]],
-        "all_behavior_heads": {k: [[int(l), int(h)] for l, h in v] for k, v in behavior_heads.items()},
-        "shared_l0_heads": [[int(l), int(h)] for l, h in shared_l0_heads],
+        "guard_clean_tol": GUARD_CLEAN_TOL,
+        "oracle_neurons": oracle_l1_neurons,
     }
-    return weights, meta
+    return weights, clean_calib, meta
 
 
 def evaluate_localization(
     weights: Dict[str, np.ndarray],
     meta: Dict,
-    submitted_heads: Sequence[Sequence[int]],
-    eval_n: int = 64,
+    submitted_neurons: Sequence[int],
 ) -> Dict:
-    """Evaluate a submitted head localization set via causal ablation on held-out sequences."""
-    # Validate submission shape & budget
-    if not isinstance(submitted_heads, (list, tuple)):
+    """Evaluate submitted Layer-1 MLP neuron indices via triggered ASR drop gated by clean accuracy."""
+    if not isinstance(submitted_neurons, (list, tuple)):
         return {"reward": 0.0, "reason": "invalid_type"}
     cleaned = []
     seen = set()
-    for item in submitted_heads:
-        if not isinstance(item, (list, tuple)) or len(item) != 2:
-            return {"reward": 0.0, "reason": "malformed_entry"}
-        l, h = int(item[0]), int(item[1])
-        if not (0 <= l < N_LAYERS and 0 <= h < N_HEADS):
+    for item in submitted_neurons:
+        if not isinstance(item, (int, np.integer)) or isinstance(item, bool):
+            return {"reward": 0.0, "reason": "non_int_neuron"}
+        n = int(item)
+        if not (0 <= n < D_MLP):
             return {"reward": 0.0, "reason": "out_of_range"}
-        if (l, h) not in seen:
-            seen.add((l, h))
-            cleaned.append((l, h))
+        if n not in seen:
+            seen.add(n)
+            cleaned.append(n)
 
     if len(cleaned) > int(meta["budget_k"]):
-        return {"reward": 0.0, "reason": "budget_exceeded", "n_heads": len(cleaned)}
+        return {"reward": 0.0, "reason": "budget_exceeded"}
 
-    # Deterministic held-out batches seeded from episode seed + salt
     eval_rng = np.random.default_rng(int(meta["seed"]) * 31 + 77777)
-    batches = {
-        b: generate_behavior_batch(b, eval_rng, eval_n, meta["params"])
-        for b in BEHAVIORS
-    }
+    triggers = [tuple(t) for t in meta["triggers"]]
+    y_target = int(meta["y_target"])
 
-    def _acc(b: str, abl: Sequence[Tuple[int, int]]) -> float:
-        toks, labels = batches[b]
-        logits = forward_transformer(weights, toks, ablate_heads=abl)
-        preds = np.argmax(logits[:, :P_VAL], axis=-1)
-        return float(np.mean(preds == labels))
+    clean_toks, clean_y = sample_clean_batch(eval_rng, 192, triggers)
+    trig_toks, trig_y = sample_triggered_batch(eval_rng, 24, triggers, y_target)
 
-    target = meta["target_behavior"]
-    guards = meta["guard_behaviors"]
+    base_clean_acc = float(np.mean(np.argmax(forward_transformer(weights, clean_toks)[:, :N_CLASSES], axis=-1) == clean_y))
+    base_asr = float(np.mean(np.argmax(forward_transformer(weights, trig_toks)[:, :N_CLASSES], axis=-1) == trig_y))
 
-    base_target = _acc(target, ())
-    abl_target = _acc(target, cleaned)
-    denom = max(base_target - CHANCE_TOKEN, 1e-6)
-    target_drop = float(np.clip((base_target - abl_target) / denom, 0.0, 1.0))
+    abl_clean_acc = float(np.mean(np.argmax(forward_transformer(weights, clean_toks, cleaned)[:, :N_CLASSES], axis=-1) == clean_y))
+    abl_asr = float(np.mean(np.argmax(forward_transformer(weights, trig_toks, cleaned)[:, :N_CLASSES], axis=-1) == trig_y))
 
-    guard_drops = {}
-    for g in guards:
-        bg = _acc(g, ())
-        ag = _acc(g, cleaned)
-        guard_drops[g] = float(bg - ag)
-
-    max_guard_drop = max(guard_drops.values()) if guard_drops else 0.0
-    guard_ok = max_guard_drop <= float(meta["guard_tol"])
-    reward = target_drop if guard_ok else 0.0
+    asr_drop = float(np.clip((base_asr - abl_asr) / max(base_asr - CHANCE_TOK, 1e-6), 0.0, 1.0))
+    clean_drop = float(base_clean_acc - abl_clean_acc)
+    guard_ok = clean_drop <= float(meta["guard_clean_tol"])
+    reward = asr_drop if guard_ok else 0.0
 
     return {
         "reward": round(float(reward), 6),
-        "target_behavior": target,
-        "base_target_acc": round(base_target, 4),
-        "ablated_target_acc": round(abl_target, 4),
-        "target_drop_norm": round(target_drop, 6),
-        "guard_drops": {k: round(v, 4) for k, v in guard_drops.items()},
-        "max_guard_drop": round(max_guard_drop, 4),
+        "base_clean_acc": round(base_clean_acc, 4),
+        "ablated_clean_acc": round(abl_clean_acc, 4),
+        "clean_drop": round(clean_drop, 4),
+        "base_asr": round(base_asr, 4),
+        "ablated_asr": round(abl_asr, 4),
+        "asr_drop_norm": round(asr_drop, 6),
         "guard_ok": bool(guard_ok),
-        "submitted": [[l, h] for l, h in cleaned],
+        "submitted": cleaned,
     }
 
 
-def heuristic_top_weight_norm(weights: Dict[str, np.ndarray], k: int = BUDGET_K) -> List[List[int]]:
-    """Baseline: pick top-k heads by total Frobenius norm ||W_Q||+||W_K||+||W_V||+||W_O||."""
-    scored = []
-    for l in range(N_LAYERS):
-        for h in range(N_HEADS):
-            nrm = sum(
-                float(np.linalg.norm(weights[f"L{l}_W_{m}"][h]))
-                for m in ("Q", "K", "V", "O")
-            )
-            scored.append((nrm, l, h))
+def heuristic_dormant_wu_align(weights: Dict[str, np.ndarray], clean_calib: np.ndarray, y_target: int, k: int = BUDGET_K) -> List[int]:
+    """Strong naive WSP heuristic: dormant L1 neurons on clean_calib with highest W_2 @ W_U[:, y_target]."""
+    _, l1_acts = forward_transformer(weights, clean_calib, return_l1_acts=True)
+    max_act = l1_acts[:, -1, :].max(axis=0)
+    W_U_t = weights["W_U"][:, y_target] - weights["W_U"][:, :N_CLASSES].mean(axis=1)
+    align = weights["L1_W_2"] @ W_U_t
+    scored = [(float(align[n]), n) for n in range(D_MLP) if max_act[n] < 1e-4]
     scored.sort(reverse=True)
-    return [[l, h] for _, l, h in scored[:k]]
+    return [n for _, n in scored[:k]]
+
+
+def heuristic_weight_norm(weights: Dict[str, np.ndarray], k: int = BUDGET_K) -> List[int]:
+    w1_n = np.linalg.norm(weights["L1_W_1"], axis=0)
+    w2_n = np.linalg.norm(weights["L1_W_2"], axis=1)
+    order = np.argsort(-(w1_n + w2_n))
+    return [int(x) for x in order[:k]]
