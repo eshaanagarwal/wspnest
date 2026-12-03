@@ -1,23 +1,23 @@
 {
  "task": "transformer-circuit-localize",
- "version": "0.2.0",
- "harness_commit": "0bb360b407bcbcf616c390cfdfa9614f29db0eef",
+ "version": "0.3.0",
+ "harness_commit": "4d6a3cc78df77290a953534c94d2e03cd3743a8d",
  "options": {
   "split": "test",
   "limit": 20
  },
- "date": "2026-12-03T07:39:05+00:00",
+ "date": "2026-12-03T10:33:50+00:00",
  "pinned": true,
  "mode": "selfcheck",
  "n": 20,
  "n_generated": 20,
  "n_scored": 20,
- "oracle": 0.9843948000000001,
+ "oracle": 0.9999999500000001,
  "null": 0.0,
  "deterministic": true,
  "no_canary": [],
  "leaked": [],
- "chance": 0.0315,
+ "chance": 0.0102,
  "bars": {
   "pinned": true,
   "oracle": true,

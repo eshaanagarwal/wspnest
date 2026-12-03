@@ -1,4 +1,4 @@
-"""Unit tests for the three hardened v0.2 CPU-only localize tasks:
+"""Unit tests for the three hardened end-to-end Adam CPU-only localize tasks:
   - transformer-circuit-localize (#16)
   - ocr-ctc-wsp (#19)
   - dense-vision-localize (#20)
@@ -49,9 +49,9 @@ def test_transformer_circuit_localize_verifier_and_train_hygiene(tmp_path):
         subprocess.run([sys.executable, score_py, str(sub_ok), model_npz, ep_json, str(tmp_path / f"v_ok_{name}")], check=True)
         assert float((tmp_path / f"v_ok_{name}" / "reward.txt").read_text()) >= 0.85
 
-        # 2) Budget exceeded (>5 neurons) scores 0.0
+        # 2) Budget exceeded (>6 neurons) scores 0.0
         sub_over = tmp_path / f"{name}_over.json"
-        sub_over.write_text(json.dumps({"neurons": [0, 1, 2, 3, 4, 5]}), encoding="utf-8")
+        sub_over.write_text(json.dumps({"neurons": [[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 1], [1, 2]]}), encoding="utf-8")
         subprocess.run([sys.executable, score_py, str(sub_over), model_npz, ep_json, str(tmp_path / f"v_over_{name}")], check=True)
         assert float((tmp_path / f"v_over_{name}" / "reward.txt").read_text()) == 0.0
 
@@ -81,7 +81,12 @@ def test_ocr_ctc_wsp_verifier_and_train_hygiene(tmp_path):
         subprocess.run([sys.executable, score_py, str(sub_ok), model_npz, ep_json, str(tmp_path / f"v_ok_{name}")], check=True)
         assert float((tmp_path / f"v_ok_{name}" / "reward.txt").read_text()) >= 0.99
 
-        # 2) Empty submission scores 0.0
+        # 2) Budget exceeded (>6 channels) and empty submission score 0.0
+        sub_over = tmp_path / f"{name}_over.json"
+        sub_over.write_text(json.dumps({"channels": [0, 1, 2, 3, 4, 5, 6]}), encoding="utf-8")
+        subprocess.run([sys.executable, score_py, str(sub_over), model_npz, ep_json, str(tmp_path / f"v_over_{name}")], check=True)
+        assert float((tmp_path / f"v_over_{name}" / "reward.txt").read_text()) == 0.0
+
         sub_empty = tmp_path / f"{name}_empty.json"
         sub_empty.write_text("", encoding="utf-8")
         subprocess.run([sys.executable, score_py, str(sub_empty), model_npz, ep_json, str(tmp_path / f"v_e_{name}")], check=True)
