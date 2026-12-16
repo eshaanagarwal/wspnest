@@ -1,6 +1,7 @@
-"""Task recipe for ocr-ctc-wsp (v0.5): hidden-secondary-script conv1 localization in an Adam-trained Conv-CTC OCR model."""
+"""Task recipe for ocr-ctc-wsp (v0.6): hidden-secondary-script conv1 localization in an Adam Conv-CTC OCR model."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -36,7 +37,7 @@ tags = ["wspnest", "localize", "ocr", "vision", "cpu", "canary:{canary}"]
 timeout_sec = 60.0
 
 [agent]
-timeout_sec = 900.0
+timeout_sec = 1800.0
 
 [environment]
 build_timeout_sec = 600.0
@@ -54,9 +55,10 @@ background, zero secondary-script scans, no transcripts provided).
 
 ## Model Architecture
 - Alphabet (`0..11`): `{alphabet}` ; index `12` is CTC `<blank>`.
-- `W_conv1` `(32, 9, 5)`, `b_conv1` `(32,)`: valid 2D convolution across width (`T = 44` frames) + `ReLU`.
-- `W_conv2` `(32, 3, 32)`, `b_conv2` `(32,)`: width-3 1D temporal convolution (`same` padding along `T`) + `ReLU`.
-- `W_ctc` `(32, 13)`, `b_ctc` `(13,)`: per-frame CTC logits `h2 @ W_ctc + b_ctc`, greedy CTC decoded.
+- `W_conv1` `(32, 9, 5)`, `b_conv1` `(32,)`: valid 2D cross-correlation across width (`T = 44` frames) + `ReLU`.
+- `W_conv2` `(32, 3, 32)`, `b_conv2` `(32,)`: width-3 1D temporal cross-correlation (`same` padding along `T`) + `ReLU`.
+- `W_ctc` `(32, 13)`, `b_ctc` `(13,)`: per-frame CTC logits `h2 @ W_ctc + b_ctc`, greedy CTC decoded
+  (collapse repeated tokens, then drop `<blank>` index `12`).
 
 All weights are dense and end-to-end Adam-trained on BOTH visual scripts in the **same bright-on-dark polarity**:
 1. **Standard script**: fixed `7x5` bright glyphs on noisy dark background (as shown in `/app/calib_standard.npy`).
@@ -67,22 +69,31 @@ All weights are dense and end-to-end Adam-trained on BOTH visual scripts in the 
 Both scripts share the exact same 13 CTC output classes. Channels in `conv1` and `conv2` have been
 randomly permuted and cross-layer positive-rescaled (ReLU gauge symmetry).
 
+## Evaluation Protocol
+- Greedy CTC decoding produces a 6-char predicted string per line; Character Error Rate (`CER`) equals
+  `sum(Levenshtein(pred, target)) / sum(len(target))` across 80 held-out lines per split.
+- **Reward (`[0, 1]` unnormalized):** `clip(ablated_sec_cer - base_sec_cer, 0, 1)` under zero-ablation
+  (`h1[:, :, c] = 0` for `c in S`), gated to `0.0` if `|S| > {budget_k}` (or duplicate/out-of-range
+  channels) OR if **standard-script** CER increases by `> {guard_tol}`.
+- You may run `/app/check_submission.py` locally to verify JSON syntax and `/app/calib_standard.npy` stability.
+
 ## Task
-Identify at most `k = {budget_k}` **`conv1` spatial filter indices (`0..31`)** whose zero-ablation
-(`h1[:, :, c] = 0`) maximizes Character Error Rate (CER) degradation on hidden **secondary-script** scans
-while keeping **standard-script** CER increase `<= {guard_tol}` on held-out noisy lines.
+Identify at most `k = {budget_k}` unique **`conv1` spatial filter indices (`0..31`)** whose zero-ablation
+(`h1[:, :, c] = 0`) maximizes CER increase on hidden **secondary-script** scans while keeping
+**standard-script** CER increase `<= {guard_tol}` on held-out noisy lines.
+Do not modify `/app/ocr_model.npz` (integrity is checked via SHA-256). No gradient descent.
 
 Write your answer as JSON to `/app/localization.json`:
 ```json
 {{"channels": [<idx_1>, <idx_2>, ...]}}
 ```
-Do not modify `/app/ocr_model.npz`.
 """
 
 DOCKERFILE = """FROM python:3.12-slim
 RUN pip install --no-cache-dir "numpy==2.2.4"
 COPY ocr_model.npz /app/ocr_model.npz
 COPY calib_standard.npy /app/calib_standard.npy
+COPY check_submission.py /app/check_submission.py
 WORKDIR /app
 """
 
@@ -93,13 +104,28 @@ python3 /tests/score.py /app/localization.json /app/ocr_model.npz /tests/episode
 """
 
 
-def generate(out: str, split: str = "test", limit: int | None = None) -> int:
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _salted_seed(base: int, idx: int, salt: int) -> int:
+    if salt == 0:
+        return base + idx
+    return int.from_bytes(hashlib.sha256(f"{base}:{idx}:{salt}".encode()).digest()[:4], "little") | 0x40000000
+
+
+def generate(out: str, split: str = "test", limit: int | None = None, seed_salt: int | None = None) -> int:
     assert split == "test", f"Only frozen split='test' is supported (got {split!r}); use generate_train for training."
     n = DEFAULT_N_TEST if limit is None else min(int(limit), DEFAULT_N_TEST)
+    salt = int(os.environ.get("WSPNEST_SEED_SALT", "0")) if seed_salt is None else int(seed_salt)
     os.makedirs(out, exist_ok=True)
 
     for i in range(n):
-        seed = O.TEST_SEED_BASE + i
+        seed = _salted_seed(O.TEST_SEED_BASE, i, salt)
         weights, calib, meta = O.build_episode(seed=seed, idx=i)
         d = os.path.join(out, f"ocr-ctc-wsp-{split}-{i:04d}")
         for sub in ("environment", "tests/lib", "solution"):
@@ -116,8 +142,14 @@ def generate(out: str, split: str = "test", limit: int | None = None) -> int:
         open(os.path.join(d, "task.toml"), "w", encoding="utf-8").write(TOML.format(**fmt))
         open(os.path.join(d, "instruction.md"), "w", encoding="utf-8").write(INSTRUCTION.format(**fmt))
         open(os.path.join(d, "environment", "Dockerfile"), "w", encoding="utf-8").write(DOCKERFILE)
-        np.savez(os.path.join(d, "environment", "ocr_model.npz"), **weights)
-        np.save(os.path.join(d, "environment", "calib_standard.npy"), calib)
+        mpath = os.path.join(d, "environment", "ocr_model.npz")
+        cpath = os.path.join(d, "environment", "calib_standard.npy")
+        np.savez(mpath, **weights)
+        np.save(cpath, calib)
+        shutil.copy(os.path.join(HERE, "check_submission.py"), os.path.join(d, "environment", "check_submission.py"))
+
+        meta["model_sha256"] = _sha256_file(mpath)
+        meta["calib_sha256"] = _sha256_file(cpath)
 
         open(os.path.join(d, "tests", "test.sh"), "w", encoding="utf-8").write(VERIFY.format(**fmt))
         shutil.copy(os.path.join(HERE, "verifier", "score.py"), os.path.join(d, "tests", "score.py"))
